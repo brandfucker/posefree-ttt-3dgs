@@ -142,7 +142,7 @@ def test_v2_pipeline_direct_projection_equal_count_replace_and_gradients():
     loss1 = (out1.post_target_renders[-1] - gt_novel).abs().mean()
     loss1.backward()
     assert model.img_feat_enc[0].weight.grad is not None and model.img_feat_enc[0].weight.grad.abs().sum() > 0
-    assert model.grid_ttt.layers[0].w_k.weight.grad is not None and model.grid_ttt.layers[0].w_k.weight.grad.abs().sum() > 0
+    assert model.grid_ttt.layers[0].k_proj.weight.grad is not None and model.grid_ttt.layers[0].k_proj.weight.grad.abs().sum() > 0
 
 
 def test_distillation_pseudo_only_empty_mask_and_zero_outside_support():
