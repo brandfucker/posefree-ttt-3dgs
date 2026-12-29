@@ -106,6 +106,8 @@ def test_v2_pipeline_direct_projection_equal_count_replace_and_gradients():
         max_replace_per_round=16,
         use_grad_checkpoint=False,
     )
+    opt = torch.optim.SGD(model.parameters(), lr=1e-2)
+    # Step 0: exact zero-init heads receive non-zero gradients first
     out = model(
         images=images,
         init_c2w=c2w,
@@ -120,11 +122,27 @@ def test_v2_pipeline_direct_projection_equal_count_replace_and_gradients():
     assert out.post_states[-1].num_gaussians == n
     assert len(out.replaced_counts) == 1 and out.replaced_counts[0] > 0
 
-    loss = (out.post_target_renders[-1] - gt_novel).abs().mean()
-    loss.backward()
+    loss0 = (out.post_target_renders[-1] - gt_novel).abs().mean()
+    loss0.backward()
     assert model.gs_delta_head[-1].weight.grad is not None and model.gs_delta_head[-1].weight.grad.abs().sum() > 0
-    assert model.img_feat_enc[0].weight.grad is not None and model.img_feat_enc[0].weight.grad.abs().sum() > 0
     assert model.adaptive_gs.spawn_decoder[-1].weight.grad is not None and model.adaptive_gs.spawn_decoder[-1].weight.grad.abs().sum() > 0
+    opt.step()
+    opt.zero_grad()
+
+    # Step 1: once zero-init heads move off zero, gradients must flow all the way to img_feat_enc and grid_ttt
+    out1 = model(
+        images=images,
+        init_c2w=c2w,
+        intrinsics=intrinsics,
+        target_c2w=target_c2w,
+        target_intrinsics=target_K,
+        init_state=init_state,
+        init_depth=init_depth,
+    )
+    loss1 = (out1.post_target_renders[-1] - gt_novel).abs().mean()
+    loss1.backward()
+    assert model.img_feat_enc[0].weight.grad is not None and model.img_feat_enc[0].weight.grad.abs().sum() > 0
+    assert model.grid_ttt.layers[0].w_k.weight.grad is not None and model.grid_ttt.layers[0].w_k.weight.grad.abs().sum() > 0
 
 
 def test_distillation_pseudo_only_empty_mask_and_zero_outside_support():
