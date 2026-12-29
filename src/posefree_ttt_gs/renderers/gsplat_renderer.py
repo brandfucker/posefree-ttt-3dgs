@@ -71,8 +71,6 @@ class GsplatRenderer:
                     if keep_mask.sum() == 0:
                         keep_mask = torch.ones_like(keep_mask)
                     bg = self.backgrounds
-                    if bg is not None and return_depth and bg.shape[-1] == 3:
-                        bg = torch.cat([bg, torch.zeros_like(bg[..., :1])], dim=-1)
                     render_out, render_alphas, _ = rasterization(
                         means=means[keep_mask],
                         quats=quats[keep_mask],
@@ -104,11 +102,8 @@ class GsplatRenderer:
                     depths_b.append(torch.cat(v_depths, dim=0))
             else:
                 bg = self.backgrounds
-                if bg is not None:
-                    if return_depth and bg.shape[-1] == 3:
-                        bg = torch.cat([bg, torch.zeros_like(bg[..., :1])], dim=-1)
-                    if bg.shape[0] == 1 and v > 1:
-                        bg = bg.expand(v, -1)
+                if bg is not None and bg.shape[0] == 1 and v > 1:
+                    bg = bg.expand(v, -1)
                 render_out, render_alphas, _ = rasterization(
                     means=means,
                     quats=quats,
