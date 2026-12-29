@@ -13,16 +13,18 @@ data:
   num_target_views: 8
 
 model:
-  backbone: anysplat_or_da3
+  backbone: anysplat_frozen
   dim: 256
-  ttt_depth: 8
+  ttt_depth: 6
   ttt_heads: 8
   num_loops: 6
   subsample_stride: 4
+  feedback_stride: 16
   spawn_per_loop: 512
-  max_gaussians: 131072
+  max_gaussians: 98304
   enable_pose_refiner: true
   enable_adaptive_gs: true
+  use_source_excluded_feedback: true
 
 loss:
   gamma: 0.85
@@ -38,6 +40,6 @@ train:
   grad_accum: 4
   lr: 1.0e-4
   weight_decay: 0.01
-  max_steps: 40000
+  max_steps: 15000
   grad_clip: 1.0
   bf16: true
