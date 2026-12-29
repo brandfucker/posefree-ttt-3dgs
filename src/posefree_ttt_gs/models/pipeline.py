@@ -155,6 +155,7 @@ class PoseFreeTTTGS(nn.Module):
         dim: int = 256,
         ttt_depth: int = 6,
         ttt_heads: int = 8,
+        mlp_ratio: float = 2.0,
         num_loops: int = 4,
         subsample_stride: int = 4,
         feedback_stride: int = 16,
@@ -165,6 +166,7 @@ class PoseFreeTTTGS(nn.Module):
         enable_adaptive_gs: bool = True,
         write_ttt_memory: bool = True,
         use_source_excluded_feedback: bool = True,
+        use_grad_checkpoint: bool = False,
     ) -> None:
         super().__init__()
         self.dim = dim
@@ -199,7 +201,13 @@ class PoseFreeTTTGS(nn.Module):
             nn.Conv2d(32, 1, kernel_size=1),
         )
 
-        self.ttt_optimizer = LoopedTTTOptimizer(dim=dim, depth=ttt_depth, num_heads=ttt_heads)
+        self.ttt_optimizer = LoopedTTTOptimizer(
+            dim=dim,
+            depth=ttt_depth,
+            num_heads=ttt_heads,
+            mlp_ratio=mlp_ratio,
+            use_checkpoint=use_grad_checkpoint,
+        )
 
         # Residual Gaussian attribute head (zero-init for exact k=0 parity when delta=0)
         self.gs_delta_head = nn.Sequential(

@@ -64,10 +64,9 @@ def evaluate_model(
             init_depth = native_out.depth.unsqueeze(2) if native_out.depth is not None else None
             state0, c2w0, pix_k0 = adapter.convert_to_state(gaussians, pred_pose, h, w)
 
-            # Strict context-only Sim(3) alignment of GT held-out target poses
+            # Strict context-only Sim(3) alignment + predicted context intrinsics (100% uncalibrated)
             tgt_c2w_aligned = align_gt_to_pred_sim3(ctx_c2w_gt, c2w0[0], tgt_c2w_gt).unsqueeze(0)
-            # Use context mean intrinsics scaled to target resolution (same sensor)
-            tgt_k = tgt_K_gt
+            tgt_k = pix_k0.mean(dim=1, keepdim=True).expand(-1, vt, -1, -1)
 
             with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=(device.type == "cuda")):
                 out = refiner(
@@ -115,11 +114,15 @@ def main() -> None:
     parser.add_argument("--anysplat-repo", type=Path, default=Path("third_party/AnySplat"))
     parser.add_argument("--data-root", type=Path, default=Path("data/re10k"))
     parser.add_argument("--out-dir", type=Path, default=Path("outputs/proxy_run"))
-    parser.add_argument("--height", type=int, default=256)
+    parser.add_argument("--height", type=int, default=252)
     parser.add_argument("--width", type=int, default=448)
+    parser.add_argument("--dim", type=int, default=128)
+    parser.add_argument("--ttt-depth", type=int, default=4)
+    parser.add_argument("--ttt-heads", type=int, default=4)
     parser.add_argument("--num-context", type=int, default=4)
     parser.add_argument("--num-target", type=int, default=4)
     parser.add_argument("--num-loops", type=int, default=6)
+    parser.add_argument("--spawn-per-loop", type=int, default=256)
     parser.add_argument("--steps", type=int, default=400)
     parser.add_argument("--eval-every", type=int, default=100)
     parser.add_argument("--lr", type=float, default=2e-4)
@@ -153,8 +156,9 @@ def main() -> None:
     val_loader = DataLoader(val_ds, batch_size=1, shuffle=False, num_workers=2, pin_memory=True)
     print(f"[train_proxy] arm={args.arm} | train_scenes={len(train_ds)} | val_scenes={len(val_ds)}")
 
-    adapter = AnySplatAdapter(args.anysplat_repo, token_dim=256, device=device)
-    renderer = GsplatRenderer()
+    adapter = AnySplatAdapter(args.anysplat_repo, token_dim=args.dim, device=device)
+    bg = adapter.backbone.decoder.background_color.to(device).unsqueeze(0)
+    renderer = GsplatRenderer(backgrounds=bg)
 
     # Probe SH degree from first batch
     sample = next(iter(val_loader))
@@ -163,18 +167,20 @@ def main() -> None:
     sh_count = s0.sh_coeffs.shape[2]
 
     refiner = PoseFreeTTTGS(
-        dim=256,
-        ttt_depth=6,
-        ttt_heads=8,
+        dim=args.dim,
+        ttt_depth=args.ttt_depth,
+        ttt_heads=args.ttt_heads,
+        mlp_ratio=2.0,
         num_loops=args.num_loops,
         feedback_stride=16,
         sh_coeffs_count=sh_count,
-        spawn_per_loop=256,
-        max_gaussians=max(s0.num_gaussians + 2048, 65536),
+        spawn_per_loop=args.spawn_per_loop,
+        max_gaussians=max(s0.num_gaussians + args.spawn_per_loop * args.num_loops + 2048, 400000),
         enable_pose_refiner=True,
         enable_adaptive_gs=(args.arm != "fixed_count"),
         write_ttt_memory=(args.arm != "no_memory"),
         use_source_excluded_feedback=False,
+        use_grad_checkpoint=True,
     ).to(device)
 
     # Trainable params: refiner + adapter's lightweight init_feature_proj (backbone stays frozen!)
@@ -230,6 +236,8 @@ def main() -> None:
 
         state0, c2w0, pix_k0 = adapter.convert_to_state(gaussians, pred_pose, h, w)
         tgt_c2w_aligned = align_gt_to_pred_sim3(ctx_c2w_gt, c2w0[0], tgt_c2w_gt).unsqueeze(0)
+        vt = tgt_imgs.shape[1]
+        tgt_k = pix_k0.mean(dim=1, keepdim=True).expand(-1, vt, -1, -1)
 
         optimizer.zero_grad(set_to_none=True)
         with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=(device.type == "cuda")):
@@ -257,9 +265,10 @@ def main() -> None:
         optimizer.step()
         step += 1
 
-        if step % 25 == 0:
+        if step == 5 or step % 25 == 0:
             elapsed = time.perf_counter() - t_start
-            print(f"[step {step:04d}/{args.steps}] loss={stats['loss']:.4f} obs={stats['obs']:.4f} novel={stats['novel_gt']:.4f} ({elapsed/step:.2f}s/step)")
+            vram_gb = torch.cuda.max_memory_allocated() / (1024 ** 3) if device.type == "cuda" else 0.0
+            print(f"[step {step:04d}/{args.steps}] loss={stats['loss']:.4f} obs={stats['obs']:.4f} novel={stats['novel_gt']:.4f} ({elapsed/step:.2f}s/step, peak_vram={vram_gb:.2f}GB)", flush=True)
 
         if step % args.eval_every == 0 or step == args.steps:
             ev = evaluate_model(adapter, refiner, renderer, val_loader, device, lpips_fn)

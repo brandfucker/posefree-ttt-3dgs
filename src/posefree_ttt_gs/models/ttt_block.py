@@ -14,6 +14,7 @@ from typing import Optional, Tuple
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from torch.utils.checkpoint import checkpoint
 
 
 class LargeChunkTTTLayer(nn.Module):
@@ -135,10 +136,12 @@ class LoopedTTTOptimizer(nn.Module):
         mlp_ratio: float = 4.0,
         beta: float = 0.5,
         dropout: float = 0.0,
+        use_checkpoint: bool = False,
     ) -> None:
         super().__init__()
         self.dim = dim
         self.depth = depth
+        self.use_checkpoint = use_checkpoint
         self.layers = nn.ModuleList(
             [
                 LargeChunkTTTLayer(
@@ -162,8 +165,16 @@ class LoopedTTTOptimizer(nn.Module):
         next_weights: list[torch.Tensor] = []
         x = tokens
         for idx, layer in enumerate(self.layers):
-            fw = None if fast_weights is None else fast_weights[idx]
-            x, new_fw = layer(x, fw, write_memory=write_memory)
+            fw = layer.init_fast_weight(tokens.shape[0], tokens.device) if fast_weights is None else fast_weights[idx]
+            if self.use_checkpoint and self.training and torch.is_grad_enabled():
+                x, new_fw = checkpoint(
+                    lambda _x, _fw, _l=layer: _l(_x, _fw, write_memory=write_memory),
+                    x,
+                    fw,
+                    use_reentrant=False,
+                )
+            else:
+                x, new_fw = layer(x, fw, write_memory=write_memory)
             next_weights.append(new_fw)
         return self.final_norm(x), next_weights
 
