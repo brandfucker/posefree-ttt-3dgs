@@ -12,13 +12,85 @@ Preserves exact native AnySplat conventions discovered in
 from __future__ import annotations
 
 import sys
+import types
 from pathlib import Path
 from typing import Optional
 
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 
 from ..models.adaptive_gs import GaussianState
+
+
+def _install_blackwell_shims() -> None:
+    """Provide pure-PyTorch 2.x shims for `xformers.ops` and `torch_scatter` if not installed.
+
+    Allows frozen AnySplat to run natively on CUDA 12.8/13.0 Blackwell GPUs (sm_120)
+    using PyTorch's built-in Flash SDPA and scatter_reduce without legacy C++ wheels.
+    """
+    if "xformers" not in sys.modules:
+        try:
+            import xformers  # noqa: F401
+        except ImportError:
+            xf = types.ModuleType("xformers")
+            xops = types.ModuleType("xformers.ops")
+            fmha = types.SimpleNamespace(flash=types.SimpleNamespace(FwOp=None, BwOp=None))
+
+            def memory_efficient_attention(q, k, v, attn_bias=None, p=0.0, scale=None, op=None):
+                # xformers uses (B, M, H, K); PyTorch SDPA uses (B, H, M, K)
+                q_t = q.transpose(1, 2)
+                k_t = k.transpose(1, 2)
+                v_t = v.transpose(1, 2)
+                out = F.scaled_dot_product_attention(q_t, k_t, v_t, attn_mask=attn_bias, dropout_p=p, scale=scale)
+                return out.transpose(1, 2)
+
+            xops.memory_efficient_attention = memory_efficient_attention
+            xops.fmha = fmha
+            xf.ops = xops
+            sys.modules["xformers"] = xf
+            sys.modules["xformers.ops"] = xops
+
+    if "torch_scatter" not in sys.modules:
+        try:
+            import torch_scatter  # noqa: F401
+        except ImportError:
+            ts = types.ModuleType("torch_scatter")
+
+            def _broadcast_index(index: torch.Tensor, src: torch.Tensor, dim: int) -> torch.Tensor:
+                dim = dim if dim >= 0 else src.ndim + dim
+                if index.ndim == 1:
+                    view_shape = [1] * src.ndim
+                    view_shape[dim] = index.shape[0]
+                    index = index.view(view_shape)
+                return index.expand_as(src)
+
+            def scatter_add(src: torch.Tensor, index: torch.Tensor, dim: int = -1, out=None, dim_size=None):
+                dim = dim if dim >= 0 else src.ndim + dim
+                idx = _broadcast_index(index.long(), src, dim)
+                if out is None:
+                    size = list(src.shape)
+                    size[dim] = int(dim_size) if dim_size is not None else (int(index.max().item()) + 1 if index.numel() > 0 else 0)
+                    out = torch.zeros(size, dtype=src.dtype, device=src.device)
+                return out.scatter_add(dim, idx, src)
+
+            def scatter_max(src: torch.Tensor, index: torch.Tensor, dim: int = -1, out=None, dim_size=None):
+                dim = dim if dim >= 0 else src.ndim + dim
+                idx = _broadcast_index(index.long(), src, dim)
+                if out is None:
+                    size = list(src.shape)
+                    size[dim] = int(dim_size) if dim_size is not None else (int(index.max().item()) + 1 if index.numel() > 0 else 0)
+                    out = torch.zeros(size, dtype=src.dtype, device=src.device)
+                    res = out.scatter_reduce(dim, idx, src, reduce="amax", include_self=False)
+                else:
+                    res = out.scatter_reduce(dim, idx, src, reduce="amax", include_self=True)
+                # Return dummy argmax tensor matching torch_scatter signature (values, argmax)
+                argmax = torch.zeros_like(res, dtype=torch.long)
+                return res, argmax
+
+            ts.scatter_add = scatter_add
+            ts.scatter_max = scatter_max
+            sys.modules["torch_scatter"] = ts
 
 
 def denormalize_intrinsics(norm_k: torch.Tensor, height: int, width: int) -> torch.Tensor:
@@ -40,6 +112,7 @@ class AnySplatAdapter(nn.Module):
         device: Optional[torch.device] = None,
     ) -> None:
         super().__init__()
+        _install_blackwell_shims()
         repo_path = str(Path(anysplat_repo).resolve())
         if repo_path not in sys.path:
             sys.path.insert(0, repo_path)
