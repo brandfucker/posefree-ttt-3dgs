@@ -51,6 +51,9 @@ def main() -> None:
     parser.add_argument("--num-context", type=int, default=4)
     parser.add_argument("--num-target", type=int, default=4)
     parser.add_argument("--max-scenes", type=int, default=100)
+    parser.add_argument("--shard-id", type=int, default=0)
+    parser.add_argument("--num-shards", type=int, default=1)
+    parser.add_argument("--local-files-only", action="store_true")
     args = parser.parse_args()
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -63,6 +66,13 @@ def main() -> None:
     import diffusers.models.embeddings as _d_emb
     if not hasattr(_d_emb, "PositionNet") and hasattr(_d_emb, "GLIGENTextBoundingboxProjection"):
         _d_emb.PositionNet = _d_emb.GLIGENTextBoundingboxProjection
+    from diffusers.loaders import PeftAdapterMixin
+    from diffusers.models.modeling_utils import ModelMixin
+    if not hasattr(ModelMixin, "_hf_peft_config_loaded"):
+        ModelMixin._hf_peft_config_loaded = False
+    for _attr in ("add_adapter", "set_adapter", "disable_adapters", "enable_adapters", "active_adapters", "delete_adapters", "set_adapters"):
+        if not hasattr(ModelMixin, _attr) and hasattr(PeftAdapterMixin, _attr):
+            setattr(ModelMixin, _attr, getattr(PeftAdapterMixin, _attr))
 
     # Load DifixPipeline from cloned nv-tlabs/Difix3D repo
     difix_src = str((args.difix_repo / "src").resolve())
@@ -70,8 +80,12 @@ def main() -> None:
         sys.path.insert(0, difix_src)
     from pipeline_difix import DifixPipeline
 
-    print(f"[gen_difix_cache] Loading {args.model_id} on {device}...", flush=True)
-    pipe = DifixPipeline.from_pretrained(args.model_id, trust_remote_code=True, torch_dtype=torch.bfloat16)
+    print(f"[gen_difix_cache] Loading {args.model_id} on {device} (shard {args.shard_id}/{args.num_shards})...", flush=True)
+    pipe = DifixPipeline.from_pretrained(
+        args.model_id,
+        local_files_only=args.local_files_only,
+        torch_dtype=torch.bfloat16,
+    )
     pipe = pipe.to(device)
     pipe.set_progress_bar_config(disable=True)
 
@@ -94,6 +108,8 @@ def main() -> None:
     t0 = time.perf_counter()
     done = 0
     for idx, batch in enumerate(loader):
+        if idx % args.num_shards != args.shard_id:
+            continue
         scene_key = batch["scene_key"][0]
         out_path = args.out_dir / f"{scene_key}.pt"
         if out_path.exists():
