@@ -1,0 +1,51 @@
+# Python & Virtual Envs
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.venv/
+venv/
+env/
+*.egg-info/
+dist/
+build/
+.pytest_cache/
+.mypy_cache/
+
+# Project local data, caches, weights, outputs, third-party clones
+data/
+datasets/
+cache/
+.cache/
+checkpoints/
+weights/
+models/
+outputs/
+logs/
+wandb/
+third_party/
+*.pt
+*.pth
+*.ckpt
+*.safetensors
+*.bin
+*.ply
+*.mp4
+*.tar
+*.tar.gz
+*.zip
+
+# Secrets & machine credentials (NEVER commit!)
+*机器*.txt
+*secret*
+*credential*
+*.pem
+*.key
+.env
+.env.*
+
+# OS & Editors
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
