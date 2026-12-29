@@ -149,10 +149,12 @@ class AnySplatAdapter(nn.Module):
     ) -> tuple[GaussianState, torch.Tensor, torch.Tensor]:
         """Losslessly convert native AnySplat output to (GaussianState, c2w, pixel_K)."""
         xyz = gaussians.means.detach()                                       # (B, N, 3)
-        scales = gaussians.scales.detach().clamp(min=1e-6, max=50.0)         # (B, N, 3)
+        scales = gaussians.scales.detach().clamp(min=1e-8, max=50.0)         # (B, N, 3)
         log_scales = torch.log(scales)
-        rotations = gaussians.rotations.detach()                             # (B, N, 4)
-        opacities = gaussians.opacities.detach().clamp(1e-5, 1.0 - 1e-5)     # (B, N) or (B, N, 1)
+        # CRITICAL: AnySplat stores quaternions in scipy xyzw order; gsplat expects wxyz!
+        rot_xyzw = gaussians.rotations.detach()
+        rotations = torch.cat([rot_xyzw[..., 3:4], rot_xyzw[..., 0:3]], dim=-1)  # (B, N, 4) wxyz
+        opacities = gaussians.opacities.detach().clamp(1e-6, 1.0 - 1e-6)     # (B, N) or (B, N, 1)
         if opacities.ndim == 2:
             opacities = opacities.unsqueeze(-1)
         opacity_logits = torch.logit(opacities)

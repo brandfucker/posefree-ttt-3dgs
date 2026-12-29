@@ -63,7 +63,8 @@ def main() -> None:
     print(f"[Gate-0] Loaded {v} views at {h}x{w} from {args.image_dir}")
 
     adapter = AnySplatAdapter(args.anysplat_repo, model_id=args.model_id, token_dim=256, device=device)
-    renderer = GsplatRenderer()
+    bg = adapter.backbone.decoder.background_color.to(device).unsqueeze(0)
+    renderer = GsplatRenderer(backgrounds=bg)
 
     # 1. Native AnySplat render vs Adapter k=0 render parity
     gaussians, pred_pose = adapter.extract_native(images_01)

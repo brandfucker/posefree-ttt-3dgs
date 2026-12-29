@@ -46,7 +46,7 @@ class GaussianState:
 
     @property
     def scales(self) -> torch.Tensor:
-        return torch.exp(self.log_scales.clamp(-10.0, 4.0))
+        return torch.exp(self.log_scales.clamp(-20.0, 4.0))
 
     @property
     def opacities(self) -> torch.Tensor:

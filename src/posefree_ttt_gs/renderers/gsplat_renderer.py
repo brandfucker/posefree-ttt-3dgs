@@ -20,14 +20,16 @@ class GsplatRenderer:
 
     def __init__(
         self,
-        near_plane: float = 0.01,
+        near_plane: float = 1e-10,
         far_plane: float = 1e4,
+        radius_clip: float = 0.1,
         packed: bool = False,
         rasterize_mode: str = "classic",
         backgrounds: Optional[torch.Tensor] = None,
     ) -> None:
         self.near_plane = near_plane
         self.far_plane = far_plane
+        self.radius_clip = radius_clip
         self.packed = packed
         self.rasterize_mode = rasterize_mode
         self.backgrounds = backgrounds
@@ -79,6 +81,7 @@ class GsplatRenderer:
                         sh_degree=sh_deg,
                         near_plane=self.near_plane,
                         far_plane=self.far_plane,
+                        radius_clip=self.radius_clip,
                         packed=self.packed,
                         rasterize_mode=self.rasterize_mode,
                         backgrounds=self.backgrounds,
@@ -89,6 +92,9 @@ class GsplatRenderer:
                 rgbs_b.append(torch.cat(v_rgbs, dim=0))
                 alphas_b.append(torch.cat(v_alphas, dim=0))
             else:
+                bg = self.backgrounds
+                if bg is not None and bg.shape[0] == 1 and v > 1:
+                    bg = bg.expand(v, -1)
                 render_colors, render_alphas, _ = rasterization(
                     means=means,
                     quats=quats,
@@ -102,9 +108,10 @@ class GsplatRenderer:
                     sh_degree=sh_deg,
                     near_plane=self.near_plane,
                     far_plane=self.far_plane,
+                    radius_clip=self.radius_clip,
                     packed=self.packed,
                     rasterize_mode=self.rasterize_mode,
-                    backgrounds=self.backgrounds,
+                    backgrounds=bg,
                 )
                 rgbs_b.append(render_colors.permute(0, 3, 1, 2))
                 alphas_b.append(render_alphas.permute(0, 3, 1, 2))
