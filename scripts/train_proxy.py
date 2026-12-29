@@ -197,7 +197,12 @@ def main() -> None:
 
     try:
         import lpips
-        lpips_fn = lpips.LPIPS(net="alex").to(device).eval()
+        _orig_load = torch.load
+        torch.load = lambda *a, **kw: _orig_load(*a, **{**kw, "weights_only": False})
+        try:
+            lpips_fn = lpips.LPIPS(net="alex").to(device).eval()
+        finally:
+            torch.load = _orig_load
     except Exception as exc:
         print(f"[warn] LPIPS unavailable: {exc}", flush=True)
         lpips_fn = None
@@ -252,14 +257,15 @@ def main() -> None:
                 init_depth=init_depth,
                 renderer=renderer,
             )
-            loss, stats = criterion(
-                post_obs_renders=out.post_obs_renders,
-                gt_obs=ctx_imgs,
-                post_target_renders=out.post_target_renders,
-                gt_novel=tgt_imgs,
-                keep_probs=out.keep_probs,
-                pose_deltas=out.pose_deltas,
-            )
+        # Compute loss strictly in FP32 outside autocast for exact SSIM stability
+        loss, stats = criterion(
+            post_obs_renders=out.post_obs_renders,
+            gt_obs=ctx_imgs,
+            post_target_renders=out.post_target_renders,
+            gt_novel=tgt_imgs,
+            keep_probs=out.keep_probs,
+            pose_deltas=out.pose_deltas,
+        )
 
         loss.backward()
         torch.nn.utils.clip_grad_norm_(trainable_params, 1.0)

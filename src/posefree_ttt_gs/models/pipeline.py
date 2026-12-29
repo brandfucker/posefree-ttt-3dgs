@@ -386,15 +386,15 @@ class PoseFreeTTTGS(nn.Module):
             updated_fb = updated_joint[:, :n_fb, :]
             updated_gs_tokens = updated_joint[:, n_fb:, :]
 
-            # Residual update in unconstrained parameter spaces (no dead clamp grads)
+            # Residual update scaled to physical scene/Gaussian magnitudes (prevents early overshoot)
             delta = self.gs_delta_head(updated_gs_tokens)
             new_sh = state.sh_coeffs.clone()
-            new_sh[:, :, 0, :] = new_sh[:, :, 0, :] + torch.tanh(delta[..., 11:14]) * 0.5
+            new_sh[:, :, 0, :] = new_sh[:, :, 0, :] + torch.tanh(delta[..., 11:14]) * 0.25
             state = GaussianState(
-                xyz=state.xyz + torch.tanh(delta[..., 0:3]) * 0.15,
-                log_scales=(state.log_scales + torch.tanh(delta[..., 3:6]) * 0.5).clamp(-10.0, 4.0),
-                rotations=F.normalize(state.rotations + delta[..., 6:10] * 0.1, dim=-1, eps=1e-6),
-                opacity_logits=(state.opacity_logits + torch.tanh(delta[..., 10:11]) * 1.5).clamp(-8.0, 8.0),
+                xyz=state.xyz + torch.tanh(delta[..., 0:3]) * 0.02,
+                log_scales=(state.log_scales + torch.tanh(delta[..., 3:6]) * 0.25).clamp(-20.0, 4.0),
+                rotations=F.normalize(state.rotations + delta[..., 6:10] * 0.05, dim=-1, eps=1e-6),
+                opacity_logits=(state.opacity_logits + torch.tanh(delta[..., 10:11]) * 0.5).clamp(-8.0, 8.0),
                 sh_coeffs=new_sh,
                 features=updated_gs_tokens,
                 keep_prob=state.keep_prob,
