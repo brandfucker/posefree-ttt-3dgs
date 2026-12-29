@@ -5,9 +5,11 @@ import torch
 from posefree_ttt_gs.losses import UncertaintyGatedDistillationLoss
 from posefree_ttt_gs.models import (
     GaussianState,
+    HierarchicalTrilinearSpatialTTT,
     LargeChunkTTTLayer,
     PoseFreeTTTGS,
     PoseFreeTTTGSv2,
+    PoseFreeTTTGSv3,
     PoseResidualRefiner,
     SpatialGridTTTLayer,
 )
@@ -163,3 +165,100 @@ def test_distillation_pseudo_only_empty_mask_and_zero_outside_support():
     assert pred.grad[:, :, :, :4, :4].abs().sum().item() > 0.0
     assert torch.isfinite(compute_psnr(pred.detach(), teacher))
     assert torch.isfinite(compute_ssim(pred.detach().view(2, 3, 16, 16), teacher.view(2, 3, 16, 16)))
+
+
+def test_v3_param_budget_and_trilinear_persistent_vs_reset():
+    # Verify exact ~64M parameter budget at full deployment config (S=25 for AnySplat degree-4 SH)
+    with torch.device("meta"):
+        full_model = PoseFreeTTTGSv3(sh_coeffs_count=25)
+        n_params = sum(p.numel() for p in full_model.parameters() if p.requires_grad)
+    assert 64_000_000 <= n_params <= 64_200_000, f"Unexpected v3 param count: {n_params:,}"
+
+    # Verify persistent vs reset two-scale trilinear memory behavior
+    torch.manual_seed(7)
+    grid = HierarchicalTrilinearSpatialTTT(in_dim=107, mem_dim=32, num_heads=4, coarse_res=4, fine_res=6)
+    fw_c0, _ = grid.init_state(1, torch.device("cpu"))
+    c = 4 ** 3
+    feat1 = torch.randn(1, 3, c, 100)
+    feat2 = torch.randn(1, 3, c, 100)
+    vdir = torch.randn(1, 3, c, 3)
+    sup = torch.ones(1, 3, c, 1)
+
+    _, _, fw_p1 = grid.write_and_read_grid(feat1, vdir, sup, grid.coarse_centers, fw_c0, reset_memory=False)
+    r_p2, _, fw_p2 = grid.write_and_read_grid(feat2, vdir, sup, grid.coarse_centers, fw_p1, reset_memory=False)
+    r_r2, _, fw_r2 = grid.write_and_read_grid(feat2, vdir, sup, grid.coarse_centers, fw_p1, reset_memory=True)
+
+    # Persistent memory carries loop-1 evidence into loop-2; reset memory discards it
+    assert not torch.allclose(fw_p2, fw_r2, atol=1e-5)
+    assert not torch.allclose(r_p2, r_r2, atol=1e-5)
+
+
+def test_v3_two_window_bptt_gradients_and_final_only_parity():
+    torch.manual_seed(11)
+    b, v, h, w = 1, 2, 28, 28
+    n = 64
+    images = torch.rand(b, v, 3, h, w)
+    native_feat = torch.randn(b, v, 16, h // 14, w // 14)
+    c2w = torch.eye(4).view(1, 1, 4, 4).repeat(b, v, 1, 1)
+    c2w[:, 1, 0, 3] = 0.15
+    intrinsics = torch.tensor([[28.0, 0.0, 14.0], [0.0, 28.0, 14.0], [0.0, 0.0, 1.0]]).view(1, 1, 3, 3).repeat(b, v, 1, 1)
+    target_c2w = c2w.clone()
+    target_K = intrinsics.clone()
+    gt_novel = torch.rand(b, v, 3, h, w)
+
+    xyz = torch.randn(b, n, 3) * 0.25
+    xyz[..., 2] = xyz[..., 2].abs() + 1.5
+    init_state = GaussianState(
+        xyz=xyz,
+        log_scales=torch.full((b, n, 3), -3.5),
+        rotations=torch.tensor([1.0, 0.0, 0.0, 0.0]).view(1, 1, 4).repeat(b, n, 1),
+        opacity_logits=torch.zeros(b, n, 1),
+        sh_coeffs=torch.zeros(b, n, 4, 3),
+        features=torch.zeros(b, n, 16),
+    )
+    init_depth = torch.full((b, v, 1, h, w), 1.8)
+
+    model = PoseFreeTTTGSv3(
+        native_feat_dim=16,
+        static_embed_dim=32,
+        static_depth=2,
+        static_heads=4,
+        static_out_dim=16,
+        dyn_dim=8,
+        mem_dim=32,
+        mem_heads=4,
+        coarse_res=4,
+        fine_res=6,
+        rec_dim=16,
+        sh_coeffs_count=4,
+        num_loops=4,
+        use_grad_checkpoint=False,
+    )
+    # 1. Exact parity between full forward and inference_final_only=True
+    model.eval()
+    with torch.no_grad():
+        out_full = model(images, c2w, intrinsics, target_c2w, target_K, init_state, init_depth, native_feat, num_loops=4, inference_final_only=False)
+        out_fast = model(images, c2w, intrinsics, target_c2w, target_K, init_state, init_depth, native_feat, num_loops=4, inference_final_only=True)
+    assert out_full.post_states[-1].num_gaussians == n
+    assert len(out_fast.post_target_renders) == 1
+    assert torch.allclose(out_full.post_target_renders[-1], out_fast.post_target_renders[-1], atol=1e-5)
+
+    # 2. Two-window truncated BPTT gradient flow (step 0 moves zero-init delta head, step 1 trains static+dyn+grid)
+    model.train()
+    opt = torch.optim.SGD(model.parameters(), lr=1e-2)
+    for step in range(2):
+        opt.zero_grad()
+        carry = model.init_carry(init_state, c2w)
+        for _ in range(2):
+            smap = model.encode_static(images, native_feat)
+            carry_next, aux = model.run_window(images, intrinsics, smap, carry, num_steps=2, target_c2w=target_c2w, target_intrinsics=target_K, init_depth=init_depth)
+            loss = (aux["post_target_renders"][-1] - gt_novel).abs().mean()
+            loss.backward()
+            carry = carry_next.detach()
+        if step == 0:
+            assert model.gs_delta_head.weight.grad is not None and model.gs_delta_head.weight.grad.abs().sum() > 0
+            opt.step()
+        else:
+            assert model.static_encoder.blocks[0].qkv.weight.grad is not None and model.static_encoder.blocks[0].qkv.weight.grad.abs().sum() > 0
+            assert model.dyn_encoder[0].weight.grad is not None and model.dyn_encoder[0].weight.grad.abs().sum() > 0
+            assert model.grid_ttt.k_proj.weight.grad is not None and model.grid_ttt.k_proj.weight.grad.abs().sum() > 0

@@ -140,6 +140,48 @@ class AnySplatAdapter(nn.Module):
         self.backbone.eval()
         return self.backbone.inference(images_01)
 
+    @torch.no_grad()
+    def extract_native_with_features(
+        self,
+        images_01: torch.Tensor,  # (B, V, 3, H, W) in [0, 1]
+        out_channels: int = 256,
+    ):
+        """Run frozen AnySplat inference and capture spatially-registered stride-14 aggregator features.
+
+        Returns `(gaussians, pred_context_pose, native_feat_map)` where `native_feat_map`
+        has shape `(B, V, out_channels, H // 14, W // 14)` in FP32, deterministically
+        channel-group-averaged from `backbone.encoder.aggregator`'s final patch tokens.
+        """
+        self.backbone.eval()
+        b, v, _, h, w = images_01.shape
+        hp, wp = h // 14, w // 14
+        captured: dict[str, torch.Tensor | int] = {}
+
+        def _hook(_mod, _inp, out):
+            toks_list, patch_start_idx = out
+            captured["tokens"] = toks_list[-1].detach()
+            captured["start_idx"] = int(patch_start_idx)
+
+        handle = self.backbone.encoder.aggregator.register_forward_hook(_hook)
+        try:
+            gaussians, pred_pose = self.backbone.inference(images_01)
+        finally:
+            handle.remove()
+
+        toks = captured["tokens"]
+        start_idx = int(captured["start_idx"])
+        patch_toks = toks[:, :, start_idx:, :].float()  # (B, V, Hp*Wp, C_agg)
+        assert patch_toks.shape[2] == hp * wp, (
+            f"Spatial token mismatch: expected {hp}*{wp}={hp*wp}, got {patch_toks.shape[2]}"
+        )
+        c_agg = patch_toks.shape[-1]
+        assert c_agg % out_channels == 0, f"Aggregator dim {c_agg} not divisible by {out_channels}"
+        group = c_agg // out_channels
+        # Deterministic channel-group mean reduction: (B, V, Hp*Wp, out_channels)
+        reduced = patch_toks.view(b, v, hp, wp, out_channels, group).mean(dim=-1)
+        feat_map = reduced.permute(0, 1, 4, 2, 3).contiguous()  # (B, V, out_channels, Hp, Wp)
+        return gaussians, pred_pose, feat_map
+
     def convert_to_state(
         self,
         gaussians,
