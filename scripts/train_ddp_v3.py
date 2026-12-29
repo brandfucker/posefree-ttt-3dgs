@@ -460,8 +460,19 @@ def main() -> None:
     # Step 0 evaluation on disjoint dev set
     eval0 = evaluate_distributed(adapter, refiner, renderer, dev_ds, device, lpips_fn, rank, world_size, args.eval_loops)
     history = [{"step": 0, "dev_eval": eval0}]
+    best_comp = float(eval0["loops"][f"k={args.train_loops}"]["composite"])
     if rank == 0:
         print(f"[Step 0 Dev Eval] {json.dumps(eval0['loops'])}", flush=True)
+
+    # Preflight check: if virtual-view Difix is enabled, verify cache coverage on train_ds
+    if use_difix and rank == 0:
+        hit = 0
+        for idx_i in range(len(train_ds)):
+            ex_key = full_train_ds_det.examples[idx_i].get("key", f"scene_{idx_i:05d}")
+            if (args.difix_cache / f"{ex_key}.pt").exists():
+                hit += 1
+        print(f"[ddp_v3] Virtual-View Difix cache coverage: {hit}/{len(train_ds)} train scenes", flush=True)
+        assert hit >= int(0.95 * len(train_ds)), f"Insufficient Difix cache coverage: {hit}/{len(train_ds)}"
 
     # Compute window splits (e.g., K=3 -> [3], K=6 -> [3, 3])
     windows: list[int] = []
@@ -604,10 +615,13 @@ def main() -> None:
                 print(f"[Step {step_idx} Dev Eval] {json.dumps(dev_ev['loops'])}", flush=True)
                 with open(args.out_dir / f"metrics_{args.arm}.json", "w") as f:
                     json.dump(history, f, indent=2)
-                torch.save(
-                    {"step": step_idx, "arm": args.arm, "refiner": model.state_dict(), "args": vars(args)},
-                    args.out_dir / f"ckpt_{args.arm}.pt",
-                )
+                payload = {"step": step_idx, "arm": args.arm, "refiner": model.state_dict(), "args": vars(args)}
+                torch.save(payload, args.out_dir / f"ckpt_{args.arm}.pt")
+                cur_comp = float(dev_ev["loops"][f"k={args.train_loops}"]["composite"])
+                if cur_comp > best_comp:
+                    best_comp = cur_comp
+                    torch.save(payload, args.out_dir / f"best_ckpt_{args.arm}.pt")
+                    print(f"[Step {step_idx}] New best dev k={args.train_loops} composite={best_comp:.4f} -> saved best_ckpt_{args.arm}.pt", flush=True)
 
     if is_dist():
         dist.destroy_process_group()
