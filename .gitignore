@@ -12,18 +12,18 @@ build/
 .pytest_cache/
 .mypy_cache/
 
-# Project local data, caches, weights, outputs, third-party clones
-data/
-datasets/
-cache/
-.cache/
-checkpoints/
-weights/
-models/
-outputs/
-logs/
-wandb/
-third_party/
+# Project root data, caches, weights, outputs, third-party clones (root-anchored so src/**/models/ is tracked!)
+/data/
+/datasets/
+/cache/
+/.cache/
+/checkpoints/
+/weights/
+/models/
+/outputs/
+/logs/
+/wandb/
+/third_party/
 *.pt
 *.pth
 *.ckpt
