@@ -56,10 +56,13 @@ def main() -> None:
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     args.out_dir.mkdir(parents=True, exist_ok=True)
 
-    # Compatibility shim for diffusers==0.27.2 on huggingface_hub>=0.26
+    # Compatibility shims for nvidia/difix_ref (written for diffusers==0.25.1) on diffusers==0.27.2 + huggingface_hub>=0.26
     import huggingface_hub
     if not hasattr(huggingface_hub, "cached_download"):
         huggingface_hub.cached_download = huggingface_hub.hf_hub_download
+    import diffusers.models.embeddings as _d_emb
+    if not hasattr(_d_emb, "PositionNet") and hasattr(_d_emb, "GLIGENTextBoundingboxProjection"):
+        _d_emb.PositionNet = _d_emb.GLIGENTextBoundingboxProjection
 
     # Load DifixPipeline from cloned nv-tlabs/Difix3D repo
     difix_src = str((args.difix_repo / "src").resolve())
