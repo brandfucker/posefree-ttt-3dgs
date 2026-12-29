@@ -127,6 +127,17 @@ class JointViewStaticEncoder(nn.Module):
         self.blocks = nn.ModuleList([_JointViewBlock(embed_dim, num_heads, mlp_ratio) for _ in range(depth)])
         self.out_norm = nn.LayerNorm(embed_dim, elementwise_affine=False)
         self.out_proj = nn.Linear(embed_dim, out_dim, bias=False)
+        # Pixel-aligned stride-4 RGB refinement so static correspondence features align sharply with edges
+        self.rgb_s4 = nn.Sequential(
+            nn.Conv2d(3, 32, kernel_size=3, stride=2, padding=1, bias=False),
+            nn.GELU(),
+            nn.Conv2d(32, 32, kernel_size=3, stride=2, padding=1, bias=False),
+            nn.GELU(),
+        )
+        self.fuse_s4 = nn.Sequential(
+            nn.Conv2d(out_dim + 32, out_dim, kernel_size=3, padding=1, bias=False),
+            nn.GELU(),
+        )
 
     def forward(
         self,
@@ -142,7 +153,8 @@ class JointViewStaticEncoder(nn.Module):
             hp, wp = max(1, h // 14), max(1, w // 14)
             nat = torch.zeros((b, v, self.native_dim, hp, wp), device=images.device, dtype=images.dtype)
 
-        rgb_p = F.adaptive_avg_pool2d(images.view(b * v, 3, h, w), (hp, wp)).view(b, v, 3, hp, wp)
+        img_bv = images.view(b * v, 3, h, w)
+        rgb_p = F.adaptive_avg_pool2d(img_bv, (hp, wp)).view(b, v, 3, hp, wp)
         x = torch.cat([nat, rgb_p], dim=2)  # (B, V, 259, Hp, Wp)
         x = x.permute(0, 1, 3, 4, 2).reshape(b, v * hp * wp, self.native_dim + 3)
 
@@ -155,8 +167,11 @@ class JointViewStaticEncoder(nn.Module):
             else:
                 x = blk(x)
 
-        out = self.out_proj(self.out_norm(x))  # (B, V*Hp*Wp, out_dim)
-        return out.view(b, v, hp, wp, self.out_dim).permute(0, 1, 4, 2, 3).contiguous()
+        coarse_s14 = self.out_proj(self.out_norm(x)).view(b * v, hp, wp, self.out_dim).permute(0, 3, 1, 2).contiguous()
+        rgb_f4 = self.rgb_s4(img_bv)
+        up_s4 = F.interpolate(coarse_s14, size=rgb_f4.shape[-2:], mode="bilinear", align_corners=False)
+        fused_s4 = up_s4 + self.fuse_s4(torch.cat([up_s4, rgb_f4], dim=1))
+        return fused_s4.view(b, v, self.out_dim, rgb_f4.shape[-2], rgb_f4.shape[-1])
 
 
 def _trilinear_indices_and_weights(
@@ -245,6 +260,11 @@ class HierarchicalTrilinearSpatialTTT(nn.Module):
         self.v_proj = nn.Linear(mem_dim, mem_dim, bias=False)
         self.q_proj = nn.Linear(mem_dim, mem_dim, bias=False)
         self.eta_proj = nn.Linear(mem_dim, num_heads, bias=False)
+        # Per-cell, per-head Gated Delta-Rule retention gate alpha in (0, 1)
+        # Strictly generalizes Reset (alpha -> 0) while allowing occluded cells to accumulate memory (alpha -> 1)
+        self.alpha_proj = nn.Linear(mem_dim, num_heads)
+        nn.init.zeros_(self.alpha_proj.weight)
+        nn.init.constant_(self.alpha_proj.bias, -0.5)
         self.read_norm = nn.LayerNorm(self.head_dim, elementwise_affine=False)
         self.out_proj = nn.Linear(mem_dim, mem_dim, bias=False)
 
@@ -299,7 +319,14 @@ class HierarchicalTrilinearSpatialTTT(nn.Module):
         v_denom = valid.sum(dim=2).clamp(min=1.0)
         view_summary = (h * valid).sum(dim=2) / v_denom                # (B, V, mem_dim)
 
-        # Delta-rule write strictly in FP32 with per-cell support normalization
+        # Cell-aggregated evidence for retention gate & read query
+        c_denom = valid.sum(dim=1).clamp(min=1.0)                      # (B, C, 1)
+        h_cell = (h * valid).sum(dim=1) / c_denom                      # (B, C, mem_dim)
+
+        # Gated Delta-Rule write strictly in FP32 with per-cell retention gate alpha in (0, 1)
+        alpha = torch.sigmoid(self.alpha_proj(h_cell).float()).view(b, c, self.num_heads, 1, 1)
+        w_decayed = torch.zeros_like(w_prev) if reset_memory else (w_prev * alpha)
+
         k = F.normalize(self.k_proj(h).view(b, v, c, self.num_heads, self.head_dim).float(), dim=-1, eps=1e-6)
         val = self.v_proj(h).view(b, v, c, self.num_heads, self.head_dim).float()
         eta = torch.sigmoid(self.eta_proj(h).float()) * self.beta * valid.float()  # (B, V, C, H)
@@ -309,16 +336,14 @@ class HierarchicalTrilinearSpatialTTT(nn.Module):
         v_t = val.permute(0, 2, 3, 1, 4)
         e_t = eta.permute(0, 2, 3, 1).unsqueeze(-1)  # (B, C, H, V, 1)
 
-        pred = torch.matmul(k_t, w_prev)             # (B, C, H, V, Dh)
+        pred = torch.matmul(k_t, w_decayed)          # (B, C, H, V, Dh)
         err = v_t - pred
         eta_sum = e_t.sum(dim=-2, keepdim=True)      # (B, C, H, 1, 1)
         has_upd = (eta_sum > 1e-6).float()
         delta_w = torch.matmul(k_t.transpose(-1, -2), err * e_t) / eta_sum.clamp(min=1e-6)
-        w_new = w_prev + delta_w * has_upd           # untouched cells stay strictly exact
+        w_new = w_decayed + delta_w * has_upd
 
         # Read ONCE per cell using view-aggregated cell evidence
-        c_denom = valid.sum(dim=1).clamp(min=1.0)                      # (B, C, 1)
-        h_cell = (h * valid).sum(dim=1) / c_denom                      # (B, C, mem_dim)
         q = F.normalize(self.q_proj(h_cell).view(b, c, self.num_heads, self.head_dim).float(), dim=-1, eps=1e-6)
         # (B, C, H, 1, Dh) @ (B, C, H, Dh, Dh) -> (B, C, H, Dh)
         read = torch.matmul(q.unsqueeze(-2), w_new).squeeze(-2)

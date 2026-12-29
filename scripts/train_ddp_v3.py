@@ -318,9 +318,10 @@ def main() -> None:
     parser.add_argument("--max-train-scenes", type=int, default=600)
     parser.add_argument("--dev-scenes", type=int, default=60, help="Disjoint dev scenes sliced from tail of train split")
     parser.add_argument("--locked-val-scenes", type=int, default=20, help="Locked test split confirmation scenes")
-    parser.add_argument("--lambda-lpips", type=float, default=0.05)
+    parser.add_argument("--lambda-lpips", type=float, default=0.20)
     parser.add_argument("--lambda-difix", type=float, default=0.02)
     parser.add_argument("--difix-ramp-steps", type=int, default=2000)
+    parser.add_argument("--random-tuples", action="store_true", help="Sample diverse random 4-ctx->4-tgt tuples per scene during training")
     parser.add_argument("--profile-latency", action="store_true")
     parser.add_argument("--seed", type=int, default=42)
     args = parser.parse_args()
@@ -342,7 +343,18 @@ def main() -> None:
 
     # Load train + disjoint dev scenes from train split (avoiding any leakage into locked test split!)
     total_needed = args.max_train_scenes + args.dev_scenes
-    full_train_ds = RE10KTorchDataset(
+    # Keep deterministic=True for dev split ALWAYS; allow random multi-view tuples on train split when not using fixed cache
+    train_deterministic = (not args.random_tuples) or use_difix
+    full_train_ds_tr = RE10KTorchDataset(
+        args.data_root / "train",
+        image_height=args.height,
+        image_width=args.width,
+        num_context=args.num_context,
+        num_target=args.num_target,
+        max_scenes=total_needed,
+        deterministic=train_deterministic,
+    )
+    full_train_ds_det = RE10KTorchDataset(
         args.data_root / "train",
         image_height=args.height,
         image_width=args.width,
@@ -351,11 +363,11 @@ def main() -> None:
         max_scenes=total_needed,
         deterministic=True,
     )
-    n_avail = len(full_train_ds)
+    n_avail = len(full_train_ds_det)
     n_dev = min(args.dev_scenes, max(1, n_avail // 5))
     n_tr = max(1, n_avail - n_dev)
-    train_ds = Subset(full_train_ds, list(range(0, n_tr)))
-    dev_ds = Subset(full_train_ds, list(range(n_tr, n_tr + n_dev)))
+    train_ds = Subset(full_train_ds_tr, list(range(0, n_tr)))
+    dev_ds = Subset(full_train_ds_det, list(range(n_tr, n_tr + n_dev)))
 
     locked_ds = RE10KTorchDataset(
         args.data_root / "test",
@@ -542,7 +554,7 @@ def main() -> None:
                 tgt_imgs=tgt_imgs,
                 lpips_fn=lpips_fn,
                 lambda_lpips=args.lambda_lpips,
-                apply_lpips=is_last_win,
+                apply_lpips=True,
                 difix_loss_val=difix_term,
                 lambda_difix=cur_lambda_difix,
             )
