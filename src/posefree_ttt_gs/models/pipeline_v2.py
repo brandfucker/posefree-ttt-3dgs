@@ -401,12 +401,18 @@ class PoseFreeTTTGSv2(nn.Module):
             cell_idx, local_xyz = self._assign_cells(state.xyz.detach(), scene_min, scene_scale)
 
             # Direct depth-checked 3D->2D projection & cell pooling (checkpointed to bound VRAM)
+            # Pass all loop tensors explicitly as args (never capture loop vars in a lambda!)
             if self.use_grad_checkpoint and self.training and torch.is_grad_enabled():
                 direct_obs, valid_cnt, cell_obs, cell_dir, cell_valid = checkpoint(
-                    lambda _feat: self._project_and_aggregate(
-                        state.xyz, pose_snap, intrinsics, residual, fb_alpha_d, fb_depth, _feat, cell_idx
-                    ),
+                    self._project_and_aggregate,
+                    state.xyz.detach(),
+                    pose_snap.detach(),
+                    intrinsics,
+                    residual,
+                    fb_alpha_d,
+                    fb_depth,
                     feat_s4,
+                    cell_idx,
                     use_reentrant=False,
                 )
             else:
@@ -433,8 +439,11 @@ class PoseFreeTTTGSv2(nn.Module):
             q_in = self.gs_query_enc(torch.cat([gs_attr, local_xyz, direct_obs], dim=-1))
             if self.use_grad_checkpoint and self.training and torch.is_grad_enabled():
                 ttt_read = checkpoint(
-                    lambda _q: self.grid_ttt.read(_q, cell_idx, fast_weights, chunk_size=self.chunk_size),
+                    self.grid_ttt.read,
                     q_in,
+                    cell_idx,
+                    fast_weights,
+                    self.chunk_size,
                     use_reentrant=False,
                 )
             else:
