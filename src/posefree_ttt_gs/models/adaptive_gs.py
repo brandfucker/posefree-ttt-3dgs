@@ -280,3 +280,147 @@ class AdaptivePruneSpawn(nn.Module):
             source_view_id=src_ids,
             is_newborn=torch.cat([old_nb, new_nb], dim=1),
         )
+
+    def replace_one_for_one(
+        self,
+        state: GaussianState,
+        context_images: torch.Tensor,   # (B, V, 3, H, W) observed RGB for direct DC init
+        residual_map: torch.Tensor,     # (B, V, 3, H, W)
+        opacity_map: torch.Tensor,      # (B, V, 1, H, W)
+        uncertainty_map: torch.Tensor,  # (B, V, 1, H, W)
+        c2w_snapshot: torch.Tensor,     # (B, V, 4, 4)
+        intrinsics: torch.Tensor,       # (B, V, 3, 3) pixel-space K
+        depth_z: torch.Tensor,          # (B, V, 1, H, W) camera-z depth
+        valid_view_count: torch.Tensor, # (B, N, 1) projected visibility count per incumbent
+        max_replace: int = 4096,
+        nms_kernel: int = 5,
+        grid_ttt: Optional[nn.Module] = None,
+        fast_weights: Optional[list[torch.Tensor]] = None,
+        scene_min: Optional[torch.Tensor] = None,
+        scene_scale: Optional[torch.Tensor] = None,
+    ) -> tuple[GaussianState, int]:
+        """Equal-count 1-for-1 replacement: relocate up to `max_replace` redundant splats
+        to spatially-separated high-residual / low-alpha context pixels.
+
+        Key properties:
+        - Preserves exact scene Gaussian count N (zero capacity confound vs `fixed_count`).
+        - Applies 2D max-pool NMS so candidates are spatially separated across holes/edges.
+        - Initializes newborn DC color directly from observed RGB (never gray!) + pixel footprint scale.
+        - Ranks incumbents by low opacity * low visibility contribution; protects prior newborns.
+        """
+        b, v, _, h, w = residual_map.shape
+        device, dtype = residual_map.device, residual_map.dtype
+        n_cur = state.num_gaussians
+
+        # Valid depth mask: require finite positive camera-z
+        valid_z = torch.isfinite(depth_z) & (depth_z > self.min_valid_depth) & (depth_z < self.max_valid_depth)
+        res_mag = residual_map.abs().mean(dim=2, keepdim=True)
+        hole_prio = (1.0 - opacity_map.clamp(0.0, 1.0)) * 2.0
+        prio_2d = (res_mag + hole_prio + 0.5 * uncertainty_map).view(b * v, 1, h, w)
+        prio_2d = torch.where(valid_z.view(b * v, 1, h, w), prio_2d, torch.full_like(prio_2d, -1e4))
+
+        # 2D spatial NMS suppression so candidates cover distinct locations rather than one clump
+        pad = nms_kernel // 2
+        local_max = F.max_pool2d(prio_2d, kernel_size=nms_kernel, stride=1, padding=pad)
+        is_peak = (prio_2d >= local_max - 1e-6) & (prio_2d > 0.05) & valid_z.view(b * v, 1, h, w)
+        prio_nms = torch.where(is_peak, prio_2d, torch.full_like(prio_2d, -1e4)).view(b, v * h * w)
+
+        # Determine how many valid peaks exist across batch (take min across B for dense tensor ops)
+        valid_counts = (prio_nms > 0.0).sum(dim=1)
+        m = int(min(max_replace, n_cur // 4, int(valid_counts.min().item())))
+        if m <= 0:
+            return state, 0
+
+        _, top_idx = torch.topk(prio_nms, k=m, dim=1)  # (B, M)
+
+        # Exact camera-z unprojection at selected pixels
+        ys = torch.arange(h, device=device, dtype=dtype) + 0.5
+        xs = torch.arange(w, device=device, dtype=dtype) + 0.5
+        gy, gx = torch.meshgrid(ys, xs, indexing="ij")
+        uv_pix = torch.stack([gx, gy, torch.ones_like(gx)], dim=0).view(1, 1, 3, h, w).expand(b, v, -1, -1, -1)
+        uv_norm = torch.stack([gx / max(w, 1) * 2.0 - 1.0, gy / max(h, 1) * 2.0 - 1.0], dim=0).view(1, 1, 2, h, w).expand(b, v, -1, -1, -1)
+
+        k_inv = torch.linalg.inv(intrinsics.float()).to(dtype)
+        pix_flat = uv_pix.permute(0, 1, 3, 4, 2).reshape(b, v, h * w, 3)
+        cam_ray = torch.matmul(pix_flat, k_inv.transpose(-1, -2))
+        z_flat = depth_z.clamp(self.min_valid_depth, self.max_valid_depth).permute(0, 1, 3, 4, 2).reshape(b, v, h * w, 1)
+        cam_pts = cam_ray * z_flat
+
+        R = c2w_snapshot[..., :3, :3]
+        t = c2w_snapshot[..., :3, 3]
+        world_pts = torch.matmul(cam_pts, R.transpose(-1, -2)) + t.unsqueeze(2)
+        world_dirs = F.normalize(torch.matmul(cam_ray, R.transpose(-1, -2)), dim=-1)
+        world_o = t.unsqueeze(2).expand_as(world_dirs)
+        fx = intrinsics[..., 0, 0].clamp(min=1.0).view(b, v, 1, 1)
+        footprint = (z_flat / fx).clamp(min=1e-4, max=0.5)
+
+        total_pix = v * h * w
+
+        def gather_bvhw(x: torch.Tensor) -> torch.Tensor:
+            c = x.shape[-1]
+            return torch.gather(x.reshape(b, total_pix, c), dim=1, index=top_idx.unsqueeze(-1).expand(-1, -1, c))
+
+        def gather_bvc(x: torch.Tensor) -> torch.Tensor:
+            c = x.shape[2]
+            flat = x.permute(0, 1, 3, 4, 2).reshape(b, total_pix, c)
+            return torch.gather(flat, dim=1, index=top_idx.unsqueeze(-1).expand(-1, -1, c))
+
+        obs_rgb = gather_bvc(context_images)
+        r_sel = gather_bvc(residual_map)
+        a_sel = gather_bvc(opacity_map)
+        u_sel = gather_bvc(uncertainty_map)
+        uv_sel = gather_bvc(uv_norm)
+        o_sel = gather_bvhw(world_o)
+        d_sel = gather_bvhw(world_dirs)
+        anchor_xyz = gather_bvhw(world_pts)
+        fp_sel = gather_bvhw(footprint)
+
+        cue = torch.cat([r_sel, a_sel, u_sel, o_sel, d_sel, uv_sel], dim=-1)  # (B, M, 13)
+        spawn_tokens = self.spawn_token_base + self.spawn_cue_encoder(cue)
+
+        if grid_ttt is not None and fast_weights is not None and scene_min is not None and scene_scale is not None:
+            g_res = grid_ttt.grid_res
+            norm_xyz = ((anchor_xyz - scene_min) / scene_scale.clamp(min=1e-4)).clamp(0.0, 0.9999)
+            g_idx = (norm_xyz * g_res).long().clamp(0, g_res - 1)
+            cell_idx = g_idx[..., 0] * (g_res * g_res) + g_idx[..., 1] * g_res + g_idx[..., 2]
+            spawn_tokens = grid_ttt.read(spawn_tokens, cell_idx, fast_weights)
+
+        raw = self.spawn_decoder(spawn_tokens)  # (B, M, 14)
+        xyz_new = anchor_xyz + torch.tanh(raw[..., 0:3]) * (fp_sel * 2.0)
+        log_scales_new = torch.log((fp_sel * 1.2).expand(-1, -1, 3).clamp(min=1e-4)) + torch.tanh(raw[..., 3:6]) * 0.8
+        rot_new = F.normalize(raw[..., 6:10], dim=-1, eps=1e-6)
+        op_logits_new = raw[..., 10:11].clamp(-6.0, 6.0)
+
+        # Initialize newborn DC directly from observed RGB + small residual delta (never gray!)
+        k_sh = state.sh_coeffs.shape[2]
+        sh_new = torch.zeros((b, m, k_sh, 3), device=device, dtype=dtype)
+        dc_rgb = (obs_rgb + torch.tanh(raw[..., 11:14]) * 0.15).clamp(0.0, 1.0)
+        sh_new[:, :, 0, :] = (dc_rgb - 0.5) / SH_C0
+
+        # Rank incumbents: keep top (N - M) highest contribution splats; protect previous newborns
+        with torch.no_grad():
+            vis_factor = (valid_view_count.squeeze(-1).clamp(min=0.0) + 0.25)
+            contrib = state.opacities.squeeze(-1) * vis_factor
+            if state.is_newborn is not None:
+                contrib = torch.where(state.is_newborn, contrib + 10.0, contrib)
+            _, keep_idx = torch.topk(contrib, k=n_cur - m, dim=1, sorted=False)
+
+        kept = self._gather_state(state, keep_idx)
+        old_nb = torch.zeros((b, n_cur - m), device=device, dtype=torch.bool)
+        new_nb = torch.ones((b, m), device=device, dtype=torch.bool)
+        src_ids = None
+        if kept.source_view_id is not None:
+            src_ids = torch.cat([kept.source_view_id, torch.full((b, m), -1, device=device, dtype=torch.long)], dim=1)
+
+        replaced = GaussianState(
+            xyz=torch.cat([kept.xyz, xyz_new], dim=1),
+            log_scales=torch.cat([kept.log_scales, log_scales_new], dim=1),
+            rotations=torch.cat([kept.rotations, rot_new], dim=1),
+            opacity_logits=torch.cat([kept.opacity_logits, op_logits_new], dim=1),
+            sh_coeffs=torch.cat([kept.sh_coeffs, sh_new], dim=1),
+            features=torch.cat([kept.features, spawn_tokens], dim=1),
+            keep_prob=None,
+            source_view_id=src_ids,
+            is_newborn=torch.cat([old_nb, new_nb], dim=1),
+        )
+        return replaced, m
