@@ -113,6 +113,7 @@ def main() -> None:
     parser.add_argument("--arm", choices=["full", "no_memory", "fixed_count", "no_teacher"], default="full")
     parser.add_argument("--anysplat-repo", type=Path, default=Path("third_party/AnySplat"))
     parser.add_argument("--data-root", type=Path, default=Path("data/re10k"))
+    parser.add_argument("--difix-cache", type=Path, default=None)
     parser.add_argument("--out-dir", type=Path, default=Path("outputs/proxy_run"))
     parser.add_argument("--height", type=int, default=252)
     parser.add_argument("--width", type=int, default=448)
@@ -127,6 +128,7 @@ def main() -> None:
     parser.add_argument("--eval-every", type=int, default=100)
     parser.add_argument("--lr", type=float, default=2e-4)
     parser.add_argument("--val-scenes", type=int, default=20)
+    parser.add_argument("--deterministic-train", action="store_true")
     parser.add_argument("--seed", type=int, default=42)
     args = parser.parse_args()
 
@@ -141,7 +143,7 @@ def main() -> None:
         image_width=args.width,
         num_context=args.num_context,
         num_target=args.num_target,
-        deterministic=False,
+        deterministic=(args.deterministic_train or args.difix_cache is not None),
     )
     val_ds = RE10KTorchDataset(
         args.data_root / "test",
@@ -186,6 +188,15 @@ def main() -> None:
     # Trainable params: refiner + adapter's lightweight init_feature_proj (backbone stays frozen!)
     trainable_params = list(refiner.parameters()) + list(adapter.init_feature_proj.parameters())
     optimizer = torch.optim.AdamW(trainable_params, lr=args.lr, weight_decay=0.01)
+    warmup_steps = min(50, max(5, args.steps // 10))
+
+    def lr_lambda(cur_step: int) -> float:
+        if cur_step < warmup_steps:
+            return float(cur_step + 1) / float(warmup_steps)
+        progress = float(cur_step - warmup_steps) / float(max(1, args.steps - warmup_steps))
+        return max(0.05, 0.5 * (1.0 + float(np.cos(np.pi * progress))))
+
+    scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda)
     criterion = UncertaintyGatedDistillationLoss(
         gamma=0.85,
         lambda_obs=0.5,
@@ -257,12 +268,27 @@ def main() -> None:
                 init_depth=init_depth,
                 renderer=renderer,
             )
+        # Optional offline Difix3D+ teacher supervision (loaded from precomputed cache, zero test-time cost)
+        difix_tgt = None
+        teacher_msk = None
+        if args.arm == "full" and args.difix_cache is not None:
+            scene_key = batch["scene_key"][0]
+            cache_file = args.difix_cache / f"{scene_key}.pt"
+            if cache_file.exists():
+                cached = torch.load(cache_file, map_location=device, weights_only=False)
+                # Ensure spatial shape matches current target renders
+                if cached["restored"].shape == tgt_imgs.shape:
+                    difix_tgt = cached["restored"].to(device)
+                    teacher_msk = cached["mask"].to(device)
+
         # Compute loss strictly in FP32 outside autocast for exact SSIM stability
         loss, stats = criterion(
             post_obs_renders=out.post_obs_renders,
             gt_obs=ctx_imgs,
             post_target_renders=out.post_target_renders,
             gt_novel=tgt_imgs,
+            difix_target=difix_tgt,
+            teacher_mask=teacher_msk,
             keep_probs=out.keep_probs,
             pose_deltas=out.pose_deltas,
         )
@@ -270,6 +296,7 @@ def main() -> None:
         loss.backward()
         torch.nn.utils.clip_grad_norm_(trainable_params, 1.0)
         optimizer.step()
+        scheduler.step()
         step += 1
 
         if step == 5 or step % 25 == 0:
