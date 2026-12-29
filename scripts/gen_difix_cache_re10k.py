@@ -137,6 +137,10 @@ def main() -> None:
         torch.save(
             {
                 "scene_key": scene_key,
+                "ctx_idx": batch["ctx_idx"][0].cpu().tolist(),
+                "tgt_idx": batch["tgt_idx"][0].cpu().tolist(),
+                "height": args.height,
+                "width": args.width,
                 "restored": torch.stack(restored_list, dim=0).unsqueeze(0).to(torch.float16),
                 "mask": torch.stack(mask_list, dim=0).unsqueeze(0).to(torch.float16),
             },

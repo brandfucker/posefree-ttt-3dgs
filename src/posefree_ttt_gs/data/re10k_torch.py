@@ -181,6 +181,8 @@ class RE10KTorchDataset(Dataset):
 
         return {
             "scene_key": ex.get("key", f"scene_{idx:05d}"),
+            "ctx_idx": torch.tensor(ctx_idx, dtype=torch.long),
+            "tgt_idx": torch.tensor(tgt_idx, dtype=torch.long),
             "context_images": ctx_images,
             "context_c2w_gt": c2w_all[ctx_idx],
             "context_K_gt": pix_k_all[ctx_idx],
