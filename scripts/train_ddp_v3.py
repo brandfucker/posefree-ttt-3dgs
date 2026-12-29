@@ -330,8 +330,9 @@ def main() -> None:
     np.random.seed(args.seed)
 
     reset_memory = args.arm.startswith("reset_")
-    use_difix = args.arm.endswith("_difix") and (args.difix_cache is not None)
-    if args.arm.endswith("_difix") and args.difix_cache is None:
+    wants_difix = args.arm in ("reset_difix", "persistent_difix")
+    use_difix = wants_difix and (args.difix_cache is not None)
+    if wants_difix and args.difix_cache is None:
         raise ValueError(f"--arm {args.arm} requires --difix-cache!")
 
     if rank == 0:
