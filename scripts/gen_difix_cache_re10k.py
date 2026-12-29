@@ -56,6 +56,11 @@ def main() -> None:
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     args.out_dir.mkdir(parents=True, exist_ok=True)
 
+    # Compatibility shim for diffusers==0.27.2 on huggingface_hub>=0.26
+    import huggingface_hub
+    if not hasattr(huggingface_hub, "cached_download"):
+        huggingface_hub.cached_download = huggingface_hub.hf_hub_download
+
     # Load DifixPipeline from cloned nv-tlabs/Difix3D repo
     difix_src = str((args.difix_repo / "src").resolve())
     if difix_src not in sys.path:
