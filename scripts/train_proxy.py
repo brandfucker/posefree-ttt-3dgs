@@ -175,7 +175,7 @@ def main() -> None:
         feedback_stride=16,
         sh_coeffs_count=sh_count,
         spawn_per_loop=args.spawn_per_loop,
-        max_gaussians=max(s0.num_gaussians + args.spawn_per_loop * args.num_loops + 2048, 400000),
+        max_gaussians=max(s0.num_gaussians + args.spawn_per_loop * args.num_loops + 2048, 480000),
         enable_pose_refiner=True,
         enable_adaptive_gs=(args.arm != "fixed_count"),
         write_ttt_memory=(args.arm != "no_memory"),
@@ -198,7 +198,8 @@ def main() -> None:
     try:
         import lpips
         lpips_fn = lpips.LPIPS(net="alex").to(device).eval()
-    except Exception:
+    except Exception as exc:
+        print(f"[warn] LPIPS unavailable: {exc}", flush=True)
         lpips_fn = None
 
     # Step 0 baseline evaluation

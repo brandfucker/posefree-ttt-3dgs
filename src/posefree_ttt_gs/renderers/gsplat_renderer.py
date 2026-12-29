@@ -116,6 +116,6 @@ class GsplatRenderer:
                 rgbs_b.append(render_colors.permute(0, 3, 1, 2))
                 alphas_b.append(render_alphas.permute(0, 3, 1, 2))
 
-        rgb = torch.stack(rgbs_b, dim=0).to(state.xyz.dtype)
-        alpha = torch.stack(alphas_b, dim=0).to(state.xyz.dtype)
+        rgb = torch.stack(rgbs_b, dim=0).clamp(0.0, 1.0).to(state.xyz.dtype)
+        alpha = torch.stack(alphas_b, dim=0).clamp(0.0, 1.0).to(state.xyz.dtype)
         return rgb, alpha

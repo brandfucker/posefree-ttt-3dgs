@@ -46,72 +46,52 @@ def parse_re10k_cameras(
 
 
 def align_gt_to_pred_sim3(
-    c2w_gt_ctx: torch.Tensor,    # (V, 4, 4)
-    c2w_pred_ctx: torch.Tensor,  # (V, 4, 4)
+    c2w_gt_ctx: torch.Tensor,      # (V, 4, 4)
+    c2w_pred_ctx: torch.Tensor,    # (V, 4, 4)
     c2w_gt_targets: torch.Tensor,  # (Vt, 4, 4)
 ) -> torch.Tensor:
     """Map GT target cameras into predicted canonical space using ONLY context cameras.
 
-    Never inspects target images or target renders. Supports both V=2 (exact
-    view-0 rotation + baseline scale alignment) and V>=3 (Umeyama Sim(3) on
-    camera centers with fallback to rotation-averaged alignment if nearly collinear).
+    Uses full SE(3) context rotations (SO(3) SVD projection of sum R_pred @ R_gt^T)
+    plus closed-form least-squares scale and translation on camera centers.
+    Completely immune to collinear-trajectory roll ambiguity (e.g., straight-hallway
+    RE10K clips where point-only Umeyama can flip upside down).
     """
     device = c2w_pred_ctx.device
     gt_ctx = c2w_gt_ctx.float().to(device)
     pr_ctx = c2w_pred_ctx.float().to(device)
     gt_tgt = c2w_gt_targets.float().to(device)
-    v = gt_ctx.shape[0]
 
-    # Step 1: Express both trajectories relative to view 0 (canonical frame)
-    gt0_inv = torch.linalg.inv(gt_ctx[0])
-    pr0 = pr_ctx[0]
-    gt_rel = gt0_inv.unsqueeze(0) @ gt_ctx        # view 0 is identity
-    pr_rel = torch.linalg.inv(pr0).unsqueeze(0) @ pr_ctx
-    tgt_rel = gt0_inv.unsqueeze(0) @ gt_tgt
+    # 1. Exact roll-free global rotation from context camera orientations:
+    #    minimize sum_i || R_align @ R_gt_i - R_pred_i ||_F^2
+    M = torch.matmul(pr_ctx[:, :3, :3], gt_ctx[:, :3, :3].transpose(-1, -2)).sum(dim=0)
+    U, _, Vt = torch.linalg.svd(M)
+    D = torch.eye(3, device=device)
+    if torch.linalg.det(U @ Vt) < 0:
+        D[2, 2] = -1.0
+    R_align = U @ D @ Vt  # (3, 3)
 
-    src_pts = gt_rel[:, :3, 3]  # (V, 3)
-    dst_pts = pr_rel[:, :3, 3]  # (V, 3)
+    # 2. Closed-form optimal scale s > 0 and translation t on camera centers:
+    #    p_pred_i ~= s * (R_align @ p_gt_i) + t
+    p_gt = gt_ctx[:, :3, 3]    # (V, 3)
+    p_pr = pr_ctx[:, :3, 3]    # (V, 3)
+    p_gt_rot = p_gt @ R_align.T
 
-    if v == 2:
-        # Exact 2-view convention: keep view 0 aligned, scale by baseline length ratio
-        src_norm = torch.linalg.norm(src_pts[1] - src_pts[0]).clamp(min=1e-6)
-        dst_norm = torch.linalg.norm(dst_pts[1] - dst_pts[0]).clamp(min=1e-6)
-        scale = float((dst_norm / src_norm).item())
-        R_align = torch.eye(3, device=device)
-        t_align = torch.zeros(3, device=device)
+    mu_s = p_gt_rot.mean(dim=0, keepdim=True)
+    mu_d = p_pr.mean(dim=0, keepdim=True)
+    s_c = p_gt_rot - mu_s
+    d_c = p_pr - mu_d
+    denom = (s_c * s_c).sum()
+    if denom < 1e-8:
+        scale = 1.0
     else:
-        # Umeyama Sim(3) between src_pts and dst_pts
-        mu_s = src_pts.mean(dim=0, keepdim=True)
-        mu_d = dst_pts.mean(dim=0, keepdim=True)
-        s_c = src_pts - mu_s
-        d_c = dst_pts - mu_d
-        var_s = (s_c ** 2).sum() / v
-        if var_s < 1e-8:
-            scale = 1.0
-            R_align = torch.eye(3, device=device)
-            t_align = (mu_d - mu_s).squeeze(0)
-        else:
-            cov = (d_c.T @ s_c) / v
-            U, S_vals, Vt = torch.linalg.svd(cov)
-            D = torch.eye(3, device=device)
-            if torch.linalg.det(U @ Vt) < 0:
-                D[2, 2] = -1.0
-            # Check collinearity: if rank < 2, fall back to view-0 rotation (R=I) + pure scale
-            if S_vals[1] < 1e-5 * S_vals[0].clamp(min=1e-6):
-                R_align = torch.eye(3, device=device)
-                scale = float(
-                    (torch.linalg.norm(d_c) / torch.linalg.norm(s_c).clamp(min=1e-6)).item()
-                )
-            else:
-                R_align = U @ D @ Vt
-                scale = float(((S_vals * torch.diag(D)).sum() / var_s).item())
-            t_align = (mu_d.squeeze(0) - scale * (R_align @ mu_s.squeeze(0)))
+        scale = float(((d_c * s_c).sum() / denom).clamp(min=1e-4, max=1e4).item())
+    t_align = (mu_d - scale * mu_s).squeeze(0)  # (3,)
 
-    # Apply Sim(3) to tgt_rel, then lift back by pr0
-    aligned = tgt_rel.clone()
-    aligned[:, :3, :3] = R_align.unsqueeze(0) @ tgt_rel[:, :3, :3]
-    aligned[:, :3, 3] = scale * (tgt_rel[:, :3, 3] @ R_align.T) + t_align.unsqueeze(0)
-    aligned = pr0.unsqueeze(0) @ aligned
+    # 3. Apply fixed Sim(3) transform to held-out GT target cameras
+    aligned = gt_tgt.clone()
+    aligned[:, :3, :3] = R_align.unsqueeze(0) @ gt_tgt[:, :3, :3]
+    aligned[:, :3, 3] = scale * (gt_tgt[:, :3, 3] @ R_align.T) + t_align.unsqueeze(0)
     return aligned.to(c2w_pred_ctx.dtype)
 
 

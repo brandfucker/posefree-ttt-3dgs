@@ -45,9 +45,11 @@ class UncertaintyGatedDistillationLoss(nn.Module):
         self.target_density = target_density
 
     def _photometric(self, pred: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
-        l1 = F.l1_loss(pred, target)
-        b, v, c, h, w = pred.shape
-        ssim_val = compute_ssim(pred.view(b * v, c, h, w), target.view(b * v, c, h, w))
+        pred_c = pred.float().clamp(0.0, 1.0)
+        tgt_c = target.float().clamp(0.0, 1.0)
+        l1 = F.l1_loss(pred_c, tgt_c)
+        b, v, c, h, w = pred_c.shape
+        ssim_val = compute_ssim(pred_c.view(b * v, c, h, w), tgt_c.view(b * v, c, h, w))
         return (1.0 - self.lambda_ssim) * l1 + self.lambda_ssim * (1.0 - ssim_val)
 
     @staticmethod
