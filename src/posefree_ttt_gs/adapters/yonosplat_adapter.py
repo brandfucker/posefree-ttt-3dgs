@@ -115,6 +115,7 @@ class YoNoSplatAdapter(nn.Module):
         use_predicted_intrinsics: bool = True,
         prune_opacity_threshold: float = 0.005,
         token_dim: int = 32,
+        use_checkpoint: bool = False,
         device: Optional[torch.device] = None,
     ) -> None:
         super().__init__()
@@ -174,7 +175,7 @@ class YoNoSplatAdapter(nn.Module):
             opacity_mapping=OpacityMappingCfg(initial=0.0, final=0.0, warm_up=1),
             num_surfaces=1,
             pose_free=True,
-            use_checkpoint=False,
+            use_checkpoint=use_checkpoint,
             gaussian_downsample_ratio=1,
             gaussians_per_axis=14,
             upscale_token_ratio=2,
@@ -208,8 +209,144 @@ class YoNoSplatAdapter(nn.Module):
             p.requires_grad = False
 
         self.init_feature_proj = nn.Linear(14, token_dim)
+        self.trainable_backbone_params: list[nn.Parameter] = []
         if device is not None:
             self.to(device)
+
+    def set_use_predicted_intrinsics(self, flag: bool) -> None:
+        """Switch predicted vs known intrinsics on BOTH adapter AND YoNoSplat backbone embedding."""
+        self.use_predicted_intrinsics = bool(flag)
+        self.encoder.backbone.use_pred_intrinsics_for_embed = bool(flag)
+
+    def unfreeze_for_joint_training(self, unfreeze_last_decoder_blocks: int = 6) -> list[nn.Parameter]:
+        """Unfreeze YoNoSplat's prediction heads + last N alternating-attention decoder blocks
+        for Stage-2 optimization-aware end-to-end joint training (keeps DINOv2 encoder frozen)."""
+        for p in self.encoder.parameters():
+            p.requires_grad = False
+        for p in self.decoder.parameters():
+            p.requires_grad = False
+
+        modules_to_unfreeze = []
+        for attr in ("point_decoder", "point_head", "gaussian_decoder", "gaussian_head", "rgb_embed", "camera_head"):
+            mod = getattr(self.encoder, attr, None)
+            if mod is not None:
+                modules_to_unfreeze.append(mod)
+
+        dec = getattr(self.encoder.backbone, "decoder", None)
+        if dec is not None and unfreeze_last_decoder_blocks > 0:
+            if isinstance(dec, (nn.ModuleList, list, tuple)):
+                modules_to_unfreeze.extend(list(dec)[-unfreeze_last_decoder_blocks:])
+            else:
+                modules_to_unfreeze.append(dec)
+
+        params: list[nn.Parameter] = []
+        seen: set[int] = set()
+        for mod in modules_to_unfreeze:
+            for p in mod.parameters():
+                if id(p) not in seen:
+                    p.requires_grad = True
+                    params.append(p)
+                    seen.add(id(p))
+        self.trainable_backbone_params = params
+        return params
+
+    def extract_and_convert_differentiable(
+        self,
+        images_01: torch.Tensor,  # (B, V, 3, H, W) in [0, 1]
+        out_channels: int = 256,
+        context_K_gt: Optional[torch.Tensor] = None,
+    ) -> tuple[GaussianState, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Differentiable YoNoSplat forward + lossless conversion for Stage-2 joint end-to-end training."""
+        b, v, _, h, w = images_01.shape
+        assert b == 1, "YoNoSplatAdapter expects batch size 1 per GPU."
+        hp, wp = h // 14, w // 14
+        norm_k_in = self._build_norm_intrinsics(b, v, images_01.device, context_K_gt, h, w)
+
+        captured: dict[str, torch.Tensor | int] = {}
+
+        def _hook(_mod, _inp, out):
+            hidden, _pos, patch_start_idx, _x_low, _intr_pred = out
+            captured["hidden"] = hidden
+            captured["start_idx"] = int(patch_start_idx)
+
+        handle = self.encoder.backbone.register_forward_hook(_hook)
+        vis_dump: dict = {}
+        # Keep EncoderYoNoSplat in eval() so pose_free NEVER triggers GT-pose scheduled sampling,
+        # and keep frozen DINOv2 encoder in eval() (no dropout). Only enable backbone.training
+        # when use_checkpoint=True so gradient checkpointing activates on unfrozen decoder blocks!
+        self.encoder.eval()
+        if self.encoder.cfg.use_checkpoint:
+            self.encoder.backbone.training = True
+            self.encoder.backbone.encoder.eval()
+        try:
+            ctx_dict = {"image": images_01.float(), "intrinsics": norm_k_in.clone()}
+            with torch.amp.autocast(
+                device_type=images_01.device.type,
+                dtype=torch.bfloat16,
+                enabled=(images_01.device.type == "cuda"),
+            ):
+                gaussians = self.encoder(ctx_dict, global_step=1_000_000, visualization_dump=vis_dump)
+        finally:
+            self.encoder.eval()
+            handle.remove()
+
+        hidden = captured["hidden"]
+        start_idx = int(captured["start_idx"])
+        patch_toks = hidden[:, start_idx:, :].float()
+        c_agg = patch_toks.shape[-1]
+        group = c_agg // out_channels
+        reduced = patch_toks.view(b, v, hp, wp, out_channels, group).mean(dim=-1)
+        feat_map = reduced.permute(0, 1, 4, 2, 3).contiguous()
+
+        c2w = vis_dump["c2w"].float()  # differentiable wrt camera_head / decoder!
+        norm_k_out = norm_k_in.clone()
+        if self.use_predicted_intrinsics and vis_dump.get("intrinsic_pred") is not None:
+            focal = vis_dump["intrinsic_pred"].detach().float().view(b, v, 2)
+            norm_k_out[..., 0, 0] = focal[..., 0].clamp(min=0.1, max=10.0)
+            norm_k_out[..., 1, 1] = focal[..., 1].clamp(min=0.1, max=10.0)
+            norm_k_out[..., 0, 2] = 0.5
+            norm_k_out[..., 1, 2] = 0.5
+
+        n_total = gaussians.means.shape[1]
+        per_view = n_total // v
+        rot_local_xyzw = gaussians.rotations.float().view(b, v, per_view, 4)
+        R_local = _quat_xyzw_to_rotmat(rot_local_xyzw)
+        R_c2w = c2w[:, :, None, :3, :3]
+        R_world = torch.matmul(R_c2w, R_local).reshape(b, n_total, 3, 3)
+        rot_world_wxyz = _rotmat_to_quat_wxyz(R_world)
+
+        xyz = gaussians.means.float()
+        scales = gaussians.scales.float().clamp(min=1e-8, max=50.0)
+        opacities = gaussians.opacities.float()
+        sh_coeffs = gaussians.harmonics.float().permute(0, 1, 3, 2).contiguous()
+        src_view_id = torch.arange(v, device=xyz.device, dtype=torch.long).repeat_interleave(per_view).unsqueeze(0)
+
+        if self.prune_opacity_threshold > 0.0:
+            keep = opacities[0].detach() > self.prune_opacity_threshold
+            if keep.sum() < 1024:
+                keep = torch.ones_like(keep)
+            xyz = xyz[:, keep]
+            scales = scales[:, keep]
+            rot_world_wxyz = rot_world_wxyz[:, keep]
+            opacities = opacities[:, keep]
+            sh_coeffs = sh_coeffs[:, keep]
+            src_view_id = src_view_id[:, keep]
+
+        log_scales = torch.log(scales)
+        opacity_logits = torch.logit(opacities.clamp(1e-6, 1.0 - 1e-6)).unsqueeze(-1)
+        pixel_k = denormalize_intrinsics(norm_k_out.detach().float(), h, w)
+        rec0 = torch.zeros((b, xyz.shape[1], self.token_dim), device=xyz.device, dtype=torch.float32)
+
+        state = GaussianState(
+            xyz=xyz,
+            log_scales=log_scales,
+            rotations=rot_world_wxyz,
+            opacity_logits=opacity_logits,
+            sh_coeffs=sh_coeffs,
+            features=rec0,
+            source_view_id=src_view_id,
+        )
+        return state, c2w, pixel_k, feat_map
 
     @property
     def background_color(self) -> torch.Tensor:
@@ -264,10 +401,23 @@ class YoNoSplatAdapter(nn.Module):
 
         handle = self.encoder.backbone.register_forward_hook(_hook)
         vis_dump: dict = {}
+        # Keep EncoderYoNoSplat in eval() so pose_free NEVER triggers GT-pose scheduled sampling,
+        # and keep frozen DINOv2 encoder in eval() (no dropout). Only enable backbone.training
+        # when use_checkpoint=True so gradient checkpointing activates on unfrozen decoder blocks!
+        self.encoder.eval()
+        if self.encoder.cfg.use_checkpoint:
+            self.encoder.backbone.training = True
+            self.encoder.backbone.encoder.eval()
         try:
             ctx_dict = {"image": images_01.float(), "intrinsics": norm_k_in.clone()}
-            gaussians = self.encoder(ctx_dict, global_step=0, visualization_dump=vis_dump)
+            with torch.amp.autocast(
+                device_type=images_01.device.type,
+                dtype=torch.bfloat16,
+                enabled=(images_01.device.type == "cuda"),
+            ):
+                gaussians = self.encoder(ctx_dict, global_step=1_000_000, visualization_dump=vis_dump)
         finally:
+            self.encoder.eval()
             handle.remove()
 
         hidden = captured["hidden"]  # (B*V, start_idx + Hp*Wp, C_agg)

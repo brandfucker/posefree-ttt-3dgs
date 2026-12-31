@@ -336,6 +336,10 @@ def main() -> None:
     parser.add_argument("--random-tuples", action="store_true")
     parser.add_argument("--lambda-lpips", type=float, default=0.05)
     parser.add_argument("--lambda-ctx", type=float, default=0.10, help="Self-supervised context photometric BA loss")
+    parser.add_argument("--finetune-backbone", action="store_true", help="Stage-2 optimization-aware joint YoNoSplat fine-tuning")
+    parser.add_argument("--backbone-lr", type=float, default=1e-5, help="Learning rate for unfrozen YoNoSplat decoder/heads")
+    parser.add_argument("--unfreeze-decoder-blocks", type=int, default=6, help="Number of last backbone decoder blocks to unfreeze")
+    parser.add_argument("--lambda-proxy-k0", type=float, default=0.10, help="Diff3R-style k=0 anchor MSE weight during joint fine-tuning")
     parser.add_argument("--eval-only", action="store_true")
     parser.add_argument("--profile-latency", action="store_true")
     parser.add_argument("--seed", type=int, default=42)
@@ -395,6 +399,7 @@ def main() -> None:
         yonosplat_repo=args.yonosplat_repo,
         ckpt_path=args.ckpt,
         use_predicted_intrinsics=(not args.known_intrinsics),
+        use_checkpoint=args.finetune_backbone,
         device=device,
     )
     bg = adapter.background_color.to(device).unsqueeze(0)
@@ -434,18 +439,32 @@ def main() -> None:
     ).to(device)
 
     n_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
+    bb_params: list[torch.nn.Parameter] = []
+    if args.finetune_backbone:
+        bb_params = adapter.unfreeze_for_joint_training(args.unfreeze_decoder_blocks)
+    n_bb_params = sum(p.numel() for p in bb_params)
+
     if args.resume is not None and args.resume.exists():
         ck = torch.load(args.resume, map_location=device, weights_only=False)
         model.load_state_dict(ck["refiner"], strict=True)
+        if "adapter_encoder" in ck:
+            adapter.encoder.load_state_dict(ck["adapter_encoder"], strict=True)
         if rank == 0:
-            print(f"[ddp_v4] Resumed weights from {args.resume} (step={ck.get('step', '?')})", flush=True)
+            print(
+                f"[ddp_v4] Resumed weights from {args.resume} (step={ck.get('step', '?')}, "
+                f"has_adapter_encoder={'adapter_encoder' in ck})",
+                flush=True,
+            )
 
     _broadcast_params(model)
+    if args.finetune_backbone:
+        _broadcast_params(adapter.encoder)
 
     if rank == 0:
         print(
             f"[ddp_v4] arm={args.arm} (use_grad_probe={use_grad_probe}) | world_size={world_size} "
-            f"| params={n_params:,} | sh_count={sh_count} | known_K={args.known_intrinsics} "
+            f"| refiner_params={n_params:,} | bb_trainable={n_bb_params:,} (finetune_bb={args.finetune_backbone}) "
+            f"| sh_count={sh_count} | known_K={args.known_intrinsics} "
             f"| train={len(train_ds)} | val={len(val_ds)} (offset={args.val_offset}) "
             f"| K={args.train_loops} (win={args.window_size}) | steps={args.steps}",
             flush=True,
@@ -478,7 +497,14 @@ def main() -> None:
             dist.destroy_process_group()
         return
 
-    optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=0.01)
+    if args.finetune_backbone and bb_params:
+        param_groups = [
+            {"params": list(model.parameters()), "lr": args.lr},
+            {"params": bb_params, "lr": args.backbone_lr},
+        ]
+    else:
+        param_groups = [{"params": list(model.parameters()), "lr": args.lr}]
+    optimizer = torch.optim.AdamW(param_groups, lr=args.lr, weight_decay=0.01)
 
     def lr_lambda(step_0: int) -> float:
         if step_0 < args.warmup_steps:
@@ -527,14 +553,21 @@ def main() -> None:
         _, vc, _, h, w = ctx_imgs.shape
         vt = tgt_imgs.shape[1]
 
-        with torch.no_grad():
-            g0, pose0, native_feat, _ = adapter.extract_native_with_features(
+        optimizer.zero_grad(set_to_none=True)
+
+        if args.finetune_backbone:
+            state0, c2w0, pix_k0, native_feat = adapter.extract_and_convert_differentiable(
                 ctx_imgs, out_channels=256, context_K_gt=ctx_k_gt if args.known_intrinsics else None
             )
-            state0, c2w0, pix_k0 = adapter.convert_to_state(g0, pose0, h, w)
             tgt_k = tgt_k_gt if args.known_intrinsics else pix_k0.mean(dim=1, keepdim=True).expand(-1, vt, -1, -1)
+        else:
+            with torch.no_grad():
+                g0, pose0, native_feat, _ = adapter.extract_native_with_features(
+                    ctx_imgs, out_channels=256, context_K_gt=ctx_k_gt if args.known_intrinsics else None
+                )
+                state0, c2w0, pix_k0 = adapter.convert_to_state(g0, pose0, h, w)
+                tgt_k = tgt_k_gt if args.known_intrinsics else pix_k0.mean(dim=1, keepdim=True).expand(-1, vt, -1, -1)
 
-        optimizer.zero_grad(set_to_none=True)
         carry = model.init_carry(state0, c2w0)
 
         total_loss_log = 0.0
@@ -543,9 +576,13 @@ def main() -> None:
 
         # 2-window truncated BPTT: supervise ALL steps (discounted MSE prevents sawtooth!)
         # + window-end LPIPS + light self-supervised context photometric BA consistency!
-        for w_steps in windows:
+        # When --finetune-backbone is enabled, Window 1 flows gradients end-to-end through the
+        # first two optimizer loops (plus a light Diff3R-style k=0 anchor MSE) directly into
+        # YoNoSplat's unfrozen decoder/heads so the initializer becomes optimization-aware!
+        for w_idx, w_steps in enumerate(windows):
+            nat_in = native_feat if (args.finetune_backbone and w_idx == 0) else native_feat.detach()
             with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=(device.type == "cuda")):
-                static_map = model.encode_static(ctx_imgs, native_feat)
+                static_map = model.encode_static(ctx_imgs, nat_in)
                 carry_next, aux = model.run_window(
                     images=ctx_imgs,
                     intrinsics=pix_k0,
@@ -588,7 +625,17 @@ def main() -> None:
                 pred_ctx, _ = renderer(carry_next.state, carry_next.c2w, pix_k0, h, w, exclude_source_view=False)
                 ctx_loss = F.mse_loss(pred_ctx.float().clamp(0.0, 1.0), ctx_gt_f)
 
-            win_loss = (1.0 / float(len(windows))) * (win_mse + args.lambda_lpips * lp_val + args.lambda_ctx * ctx_loss)
+            # Diff3R-style k=0 anchor loss on Window 1 during joint backbone fine-tuning (prevents k=0 collapse!)
+            k0_loss = torch.zeros((), device=device, dtype=torch.float32)
+            if args.finetune_backbone and w_idx == 0 and args.lambda_proxy_k0 > 0.0:
+                tgt_c2w_0 = align_gt_to_pred_sim3(ctx_c2w_gt, c2w0[0], tgt_c2w_gt).unsqueeze(0)
+                pred_0, _ = renderer(state0, tgt_c2w_0, tgt_k, h, w, exclude_source_view=False)
+                k0_loss = F.mse_loss(pred_0.float().clamp(0.0, 1.0), gt_f)
+
+            win_loss = (
+                (1.0 / float(len(windows))) * (win_mse + args.lambda_lpips * lp_val + args.lambda_ctx * ctx_loss)
+                + args.lambda_proxy_k0 * k0_loss
+            )
 
             assert torch.isfinite(win_loss), f"[rank {rank}] Non-finite loss at step {step_idx} on {scene_key}"
             win_loss.backward()
@@ -598,10 +645,16 @@ def main() -> None:
             lp_log = float(lp_val.detach().item())
 
             carry = carry_next.detach()
-            del static_map, aux, carry_next, pred_last_f, win_loss, win_mse, lp_val, ctx_loss
+            if args.finetune_backbone and w_idx == 0:
+                native_feat = native_feat.detach()
+                del state0, c2w0
+            del static_map, aux, carry_next, pred_last_f, win_loss, win_mse, lp_val, ctx_loss, k0_loss
 
         _allreduce_grads(model)
         torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+        if args.finetune_backbone and bb_params:
+            _allreduce_grads(adapter.encoder)
+            torch.nn.utils.clip_grad_norm_(bb_params, 1.0)
         optimizer.step()
         scheduler.step()
 
@@ -648,6 +701,8 @@ def main() -> None:
                 with open(args.out_dir / f"val_per_scene_{args.arm}_step{step_idx}.json", "w") as f:
                     json.dump(val_ev, f)
                 payload = {"step": step_idx, "arm": args.arm, "refiner": model.state_dict(), "args": vars(args)}
+                if args.finetune_backbone:
+                    payload["adapter_encoder"] = adapter.encoder.state_dict()
                 torch.save(payload, args.out_dir / f"ckpt_{args.arm}.pt")
                 cur_psnr = float(val_ev["loops"][f"k={args.train_loops}"]["psnr"])
                 if cur_psnr > best_psnr:
