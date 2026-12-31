@@ -382,7 +382,7 @@ class PoseFreeTTTGSv4(nn.Module):
             + (g_ls * g_ls).sum(dim=-1, keepdim=True)
             + (g_rot * g_rot).sum(dim=-1, keepdim=True)
             + (g_op * g_op)
-            + (g_sh * g_sh).sum(dim=(-2, -1), keepdim=True)
+            + (g_sh * g_sh).sum(dim=(-2, -1)).unsqueeze(-1)
         )
         active_gs_mask = (gs_energy > 1e-24).float()
 
