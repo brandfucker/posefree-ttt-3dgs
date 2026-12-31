@@ -1,0 +1,465 @@
+"""OpenEvolve-Ready Core Algorithm for PoseFree-TTT-3DGS v4:
+Joint First-Order Learned Optimizer (Per-Block Gradient Normalization,
+Two-Scale 3D Spatial Conv Preconditioner, and Joint Pose-Gaussian Update Rule).
+
+All evolutionary mutations are strictly isolated inside the
+`# EVOLVE-BLOCK-START` / `# EVOLVE-BLOCK-END` region below, while preserving:
+- Exact 1-bit `use_grad_probe` ON/OFF ablation switch (same capacity, weights, caps, loss).
+- Exact per-block active-support RMS normalization & empty-support zeroing.
+- Bounded SE(3) & Gaussian tangent updates with zero-initialized heads.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Optional
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+from .adaptive_gs import GaussianState
+from .pose_refiner import axis_angle_to_matrix
+
+
+def axis_angle_to_quat_wxyz(rotvec: torch.Tensor) -> torch.Tensor:
+    """Smooth Rodrigues map from axis-angle `(..., 3)` (radians) to unit `wxyz` quaternion `(..., 4)`.
+
+    Uses exact Taylor series near `||rotvec|| == 0` so analytical derivatives at zero are
+    strictly finite and exact: d/d(rotvec)|_0 = [0, 0.5 * I_3].
+    """
+    theta2 = (rotvec * rotvec).sum(dim=-1, keepdim=True)  # (..., 1)
+    small = theta2 < 1e-8
+    safe_theta = torch.sqrt(torch.where(small, torch.ones_like(theta2), theta2))
+    half_theta = 0.5 * safe_theta
+    # cos(theta/2) ~ 1 - theta^2 / 8
+    w = torch.where(small, 1.0 - 0.125 * theta2, torch.cos(half_theta))
+    # sin(theta/2) / theta ~ 0.5 - theta^2 / 48
+    s = torch.where(small, 0.5 - theta2 / 48.0, torch.sin(half_theta) / safe_theta)
+    return torch.cat([w, rotvec * s], dim=-1)
+
+
+def quat_mul_wxyz(q1: torch.Tensor, q2: torch.Tensor) -> torch.Tensor:
+    """Hamilton product of `wxyz` quaternions `(..., 4) x (..., 4) -> (..., 4)`."""
+    w1, x1, y1, z1 = q1.unbind(dim=-1)
+    w2, x2, y2, z2 = q2.unbind(dim=-1)
+    return torch.stack(
+        [
+            w1 * w2 - x1 * x2 - y1 * y2 - z1 * z2,
+            w1 * x2 + x1 * w2 + y1 * z2 - z1 * y2,
+            w1 * y2 - x1 * z2 + y1 * w2 + z1 * x2,
+            w1 * z2 + x1 * y2 - y1 * x2 + z1 * w2,
+        ],
+        dim=-1,
+    )
+
+
+def bound_vector_norm(vec: torch.Tensor, max_norm: torch.Tensor | float) -> torch.Tensor:
+    """Smoothly bound the L2 norm of `vec[..., :D]` to `< max_norm` with unit slope near 0."""
+    norm = torch.linalg.norm(vec, dim=-1, keepdim=True)
+    if not torch.is_tensor(max_norm):
+        max_norm_t = torch.tensor(float(max_norm), device=vec.device, dtype=vec.dtype)
+    else:
+        max_norm_t = max_norm.to(device=vec.device, dtype=vec.dtype)
+    safe_max = max_norm_t.clamp(min=1e-8)
+    scale = torch.where(
+        norm > 1e-8,
+        (safe_max * torch.tanh(norm / safe_max)) / norm.clamp(min=1e-8),
+        torch.ones_like(norm),
+    )
+    return vec * scale
+
+
+@dataclass
+class RawFirstOrderGrads:
+    """Analytical first-order context rendering gradients in local tangent coordinates (FP32)."""
+
+    g_xyz: torch.Tensor          # (B, N, 3)  dL / d(mu / E)
+    g_log_scales: torch.Tensor   # (B, N, 3)  dL / d(log s)
+    g_rot: torch.Tensor          # (B, N, 3)  dL / d(delta_theta)
+    g_opacity: torch.Tensor      # (B, N, 1)  dL / d(logit alpha)
+    g_sh: torch.Tensor           # (B, N, S, 3) dL / d(SH)
+    g_cam_rot: torch.Tensor      # (B, V, 3)  dL / d(xi_rot)  (view 0 == 0)
+    g_cam_trans: torch.Tensor    # (B, V, 3)  dL / d(xi_trans / E)  (view 0 == 0)
+    active_gs_mask: torch.Tensor # (B, N, 1)  1.0 if Gaussian received non-zero render gradient
+
+
+def trilinear_indices_and_weights(
+    xyz: torch.Tensor,          # (B, M, 3)
+    scene_min: torch.Tensor,    # (B, 1, 3)
+    scene_scale: torch.Tensor,  # (B, 1, 3)
+    grid_res: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Return 8 corner flat cell indices `(B, M, 8)` and trilinear weights `(B, M, 8)`."""
+    u = ((xyz - scene_min) / scene_scale.clamp(min=1e-4)).clamp(0.0, 1.0) * float(grid_res - 1)
+    u = u.clamp(0.0, float(grid_res - 1) - 1e-4)
+    i0 = torch.floor(u).long()
+    i1 = (i0 + 1).clamp(max=grid_res - 1)
+    f = u - i0.to(u.dtype)
+    o = 1.0 - f
+
+    r2 = grid_res * grid_res
+    r1 = grid_res
+    x0, y0, z0 = i0[..., 0] * r2, i0[..., 1] * r1, i0[..., 2]
+    x1, y1, z1 = i1[..., 0] * r2, i1[..., 1] * r1, i1[..., 2]
+
+    idx = torch.stack(
+        [
+            x0 + y0 + z0,
+            x0 + y0 + z1,
+            x0 + y1 + z0,
+            x0 + y1 + z1,
+            x1 + y0 + z0,
+            x1 + y0 + z1,
+            x1 + y1 + z0,
+            x1 + y1 + z1,
+        ],
+        dim=-1,
+    )
+    ox, oy, oz = o[..., 0], o[..., 1], o[..., 2]
+    fx, fy, fz = f[..., 0], f[..., 1], f[..., 2]
+    wts = torch.stack(
+        [
+            ox * oy * oz,
+            ox * oy * fz,
+            ox * fy * oz,
+            ox * fy * fz,
+            fx * oy * oz,
+            fx * oy * fz,
+            fx * fy * oz,
+            fx * fy * fz,
+        ],
+        dim=-1,
+    )
+    return idx, wts
+
+
+# EVOLVE-BLOCK-START
+def _rms_normalize_block(
+    g: torch.Tensor,          # (B, K, ...)
+    support_mask: torch.Tensor,  # (B, K, 1, ...) broadcastable to g
+    eps: float = 1e-12,
+    clip_val: float = 5.0,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Per-scene active-support RMS normalization.
+
+    Returns:
+      - `g_norm`: clipped `g / (s_b + eps)` zeroed on empty support
+      - `log_rms`: `(B, 1)` `log(s_b + eps)` zeroed when block has empty support
+    """
+    b = g.shape[0]
+    g_f = torch.nan_to_num(g.float(), nan=0.0, posinf=0.0, neginf=0.0)
+    mask_f = support_mask.float().expand_as(g_f)
+    g_masked = g_f * mask_f
+    denom = mask_f.reshape(b, -1).sum(dim=-1)  # (B,)
+    has_sup = (denom > 0.5).float()            # (B,)
+    mean_sq = (g_masked * g_masked).reshape(b, -1).sum(dim=-1) / denom.clamp(min=1.0)
+    s_b = torch.sqrt(mean_sq.clamp(min=0.0))   # (B,)
+
+    view_shape = [b] + [1] * (g_f.ndim - 1)
+    s_b_v = s_b.view(*view_shape)
+    has_v = has_sup.view(*view_shape)
+
+    g_norm = (g_masked / (s_b_v + eps)).clamp(-clip_val, clip_val) * has_v
+    # Center log-rms loosely around 0 using log(s_b + eps) * has_sup
+    log_rms = (torch.log(s_b + eps) * has_sup).view(b, 1)
+    return g_norm, log_rms
+
+
+def normalize_first_order_grads(
+    raw: RawFirstOrderGrads,
+    use_grad_probe: bool,
+    out_dtype: torch.dtype,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Normalize Gaussian & camera first-order gradients per-block and apply the 1-bit ON/OFF gate.
+
+    Returns:
+      - `gs_grad_feat`:  `(B, N, 20)` per-Gaussian normalized gradient vector:
+          [g_xyz(3), g_log_s(3), g_rot(3), g_opa(1), g_sh_dc(3), g_sh_hi_norm(1),
+           log_rms_blocks(6): xyz, log_s, rot, opa, sh_dc, sh_hi]
+      - `cam_grad_feat`: `(B, V, 8)` per-camera normalized gradient vector:
+          [g_cam_rot(3), g_cam_trans(3), log_rms_cam_rot(1), log_rms_cam_trans(1)]
+      - `gs_active`:     `(B, N, 1)` active Gaussian render-contribution mask (gated by ON/OFF)
+    """
+    b, n, _ = raw.g_xyz.shape
+    v = raw.g_cam_rot.shape[1]
+    gate = 1.0 if use_grad_probe else 0.0
+
+    gs_sup = raw.active_gs_mask.float()  # (B, N, 1)
+    g_xyz_n, lr_xyz = _rms_normalize_block(raw.g_xyz, gs_sup)
+    g_s_n, lr_s = _rms_normalize_block(raw.g_log_scales, gs_sup)
+    g_r_n, lr_r = _rms_normalize_block(raw.g_rot, gs_sup)
+    g_o_n, lr_o = _rms_normalize_block(raw.g_opacity, gs_sup)
+
+    g_sh_dc = raw.g_sh[:, :, 0, :]  # (B, N, 3)
+    g_dc_n, lr_dc = _rms_normalize_block(g_sh_dc, gs_sup)
+
+    if raw.g_sh.shape[2] > 1:
+        g_sh_hi = raw.g_sh[:, :, 1:, :].reshape(b, n, -1)
+        g_hi_n, lr_hi = _rms_normalize_block(g_sh_hi, gs_sup)
+        g_hi_mag = torch.linalg.norm(g_hi_n, dim=-1, keepdim=True).clamp(0.0, 5.0)
+    else:
+        g_hi_mag = torch.zeros((b, n, 1), device=raw.g_xyz.device, dtype=torch.float32)
+        lr_hi = torch.zeros((b, 1), device=raw.g_xyz.device, dtype=torch.float32)
+
+    # Scale log-rms mildly by 0.1 so initial MLP inputs are O(1)
+    gs_log_rms = torch.cat([lr_xyz, lr_s, lr_r, lr_o, lr_dc, lr_hi], dim=-1) * 0.1  # (B, 6)
+    gs_log_rms_n = gs_log_rms.unsqueeze(1).expand(b, n, 6)
+
+    gs_grad_feat = torch.cat(
+        [g_xyz_n, g_s_n, g_r_n, g_o_n, g_dc_n, g_hi_mag, gs_log_rms_n], dim=-1
+    )  # (B, N, 20)
+
+    # Camera statistics strictly exclude anchor view 0
+    cam_sup = torch.ones((b, v, 1), device=raw.g_cam_rot.device, dtype=torch.float32)
+    if v > 0:
+        cam_sup[:, 0, :] = 0.0
+    g_cr_n, lr_cr = _rms_normalize_block(raw.g_cam_rot, cam_sup)
+    g_ct_n, lr_ct = _rms_normalize_block(raw.g_cam_trans, cam_sup)
+    cam_lr = (torch.cat([lr_cr, lr_ct], dim=-1) * 0.1).unsqueeze(1).expand(b, v, 2)
+    cam_grad_feat = torch.cat([g_cr_n, g_ct_n, cam_lr], dim=-1) * cam_sup  # (B, V, 8)
+
+    # Single 1-bit ablation switch right before gradient encoding!
+    gs_grad_feat = (gs_grad_feat * gate).to(out_dtype)
+    cam_grad_feat = (cam_grad_feat * gate).to(out_dtype)
+    gs_active = (gs_sup * gate).to(out_dtype)
+    return gs_grad_feat, cam_grad_feat, gs_active
+
+
+class SpatialGradPreconditioner(nn.Module):
+    """Joint First-Order 3D Spatial Preconditioner.
+
+    1. Encodes normalized per-Gaussian gradients -> point-wise direct skip (`grad_dim = 32`).
+    2. Encodes per-camera pose gradients -> `cam_grad_dim = 32` (fed to pose head AND view grid write).
+    3. Trilinearly splats Gaussian gradient features into BOTH 8^3 and 16^3 3D grids, applies
+       a 3x3x3 neighborhood Conv3d residual block on each grid level, and trilinearly
+       interpolates spatially-preconditioned gradients back to every Gaussian.
+    """
+
+    def __init__(
+        self,
+        gs_grad_in_dim: int = 20,
+        cam_grad_in_dim: int = 8,
+        grad_dim: int = 32,
+        cam_grad_dim: int = 32,
+        coarse_res: int = 8,
+        fine_res: int = 16,
+    ) -> None:
+        super().__init__()
+        self.grad_dim = grad_dim
+        self.cam_grad_dim = cam_grad_dim
+        self.coarse_res = coarse_res
+        self.fine_res = fine_res
+
+        self.gs_grad_enc = nn.Sequential(
+            nn.Linear(gs_grad_in_dim, grad_dim, bias=False),
+            nn.GELU(),
+            nn.Linear(grad_dim, grad_dim, bias=False),
+            nn.GELU(),
+        )
+        self.cam_grad_enc = nn.Sequential(
+            nn.Linear(cam_grad_in_dim, cam_grad_dim, bias=False),
+            nn.GELU(),
+            nn.Linear(cam_grad_dim, cam_grad_dim, bias=False),
+            nn.GELU(),
+        )
+        # 3x3x3 spatial neighborhood convolution on coarse (8^3) and fine (16^3) gradient grids
+        self.coarse_conv3d = nn.Sequential(
+            nn.Conv3d(grad_dim, grad_dim, kernel_size=3, padding=1, bias=False),
+            nn.GELU(),
+            nn.Conv3d(grad_dim, grad_dim, kernel_size=3, padding=1, bias=False),
+        )
+        self.fine_conv3d = nn.Sequential(
+            nn.Conv3d(grad_dim, grad_dim, kernel_size=3, padding=1, bias=False),
+            nn.GELU(),
+            nn.Conv3d(grad_dim, grad_dim, kernel_size=3, padding=1, bias=False),
+        )
+        # Zero-init final residual conv weights so spatial preconditioning starts cleanly
+        nn.init.zeros_(self.coarse_conv3d[-1].weight)
+        nn.init.zeros_(self.fine_conv3d[-1].weight)
+
+    def encode_camera_grads(self, cam_grad_feat: torch.Tensor) -> torch.Tensor:
+        """Encode per-camera gradients `(B, V, 8) -> (B, V, cam_grad_dim)`."""
+        return self.cam_grad_enc(cam_grad_feat)
+
+    def forward_gaussian_grads(
+        self,
+        gs_grad_feat: torch.Tensor,  # (B, N, 20)
+        gs_active: torch.Tensor,     # (B, N, 1)
+        xyz: torch.Tensor,           # (B, N, 3) detached
+        scene_min: torch.Tensor,     # (B, 1, 3)
+        scene_scale: torch.Tensor,   # (B, 1, 3)
+        chunk_size: int = 65536,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Compute point-wise direct grad skip + 3x3x3 Conv3d coarse & fine preconditioned grids.
+
+        Returns:
+          - `gs_grad_direct`: `(B, N, grad_dim)` point-wise encoded gradients
+          - `coarse_grid_flat`: `(B, 8^3, grad_dim)` preconditioned coarse 3D gradient grid
+          - `fine_grid_flat`:   `(B, 16^3, grad_dim)` preconditioned fine 3D gradient grid
+        """
+        b, n, _ = xyz.shape
+        device = xyz.device
+        orig_dtype = gs_grad_feat.dtype
+        d = self.grad_dim
+        c_coarse = self.coarse_res ** 3
+        c_fine = self.fine_res ** 3
+
+        coarse_sum = torch.zeros((b, c_coarse, d), device=device, dtype=torch.float32)
+        coarse_sup = torch.zeros((b, c_coarse, 1), device=device, dtype=torch.float32)
+        fine_sum = torch.zeros((b, c_fine, d), device=device, dtype=torch.float32)
+        fine_sup = torch.zeros((b, c_fine, 1), device=device, dtype=torch.float32)
+
+        smin_f = scene_min.float()
+        sscale_f = scene_scale.float()
+
+        direct_chunks = []
+        for start in range(0, n, chunk_size):
+            end = min(start + chunk_size, n)
+            g_enc = self.gs_grad_enc(gs_grad_feat[:, start:end])  # (B, M, D)
+            direct_chunks.append(g_enc)
+
+            pts = xyz[:, start:end].detach().float()
+            w_act = gs_active[:, start:end].float()
+            g_f = g_enc.float() * w_act
+
+            for grid_res, g_sum, g_sup in (
+                (self.coarse_res, coarse_sum, coarse_sup),
+                (self.fine_res, fine_sum, fine_sup),
+            ):
+                c_idx, c_wts = trilinear_indices_and_weights(pts, smin_f, sscale_f, grid_res)
+                for corner in range(8):
+                    ci = c_idx[:, :, corner]
+                    cw = c_wts[:, :, corner : corner + 1]
+                    g_sum.scatter_add_(1, ci.unsqueeze(-1).expand(-1, -1, d), g_f * cw)
+                    g_sup.scatter_add_(1, ci.unsqueeze(-1), w_act * cw)
+
+        gs_grad_direct = torch.cat(direct_chunks, dim=1)
+
+        def _conv_grid(g_sum, g_sup, res: int, conv: nn.Module) -> torch.Tensor:
+            valid = (g_sup > 1e-4).float()
+            cell = ((g_sum / g_sup.clamp(min=1e-4)) * valid).to(orig_dtype)  # (B, R^3, D)
+            vol = cell.transpose(1, 2).reshape(b, d, res, res, res)
+            vol_out = vol + conv(vol)
+            return vol_out.reshape(b, d, res ** 3).transpose(1, 2).contiguous()
+
+        coarse_grid_flat = _conv_grid(coarse_sum, coarse_sup, self.coarse_res, self.coarse_conv3d)
+        fine_grid_flat = _conv_grid(fine_sum, fine_sup, self.fine_res, self.fine_conv3d)
+        return gs_grad_direct, coarse_grid_flat, fine_grid_flat
+
+
+def apply_bounded_gaussian_update(
+    state: GaussianState,
+    delta: torch.Tensor,          # (B, N, 10 + 3*S): xyz(3), log_s(3), rotvec(3), opa(1), sh(3*S)
+    next_rec: torch.Tensor,       # (B, N, rec_dim)
+    scene_extent: torch.Tensor,   # (B, 1, 1)
+    sh_coeffs_count: int,
+) -> GaussianState:
+    """Apply pre-registered bounded updates identically for both ON and OFF arms.
+
+    Bounds per step:
+      - xyz displacement L2 norm:  <= 0.02 * E
+      - rotation angle L2 norm:    <= 0.05 rad (right-multiplied SO(3) quaternion increment)
+      - log_scale per-component:   <= 0.25
+      - opacity_logit:             <= 0.50
+      - SH DC per-component:       <= 0.25
+      - SH higher-order component: <= 0.10
+    """
+    b, n, _ = state.xyz.shape
+    d_xyz = bound_vector_norm(delta[..., 0:3], 0.02 * scene_extent)
+    d_log_s = torch.tanh(delta[..., 3:6]) * 0.25
+    d_rotvec = bound_vector_norm(delta[..., 6:9], 0.05)
+    d_opa = torch.tanh(delta[..., 9:10]) * 0.50
+
+    d_q = axis_angle_to_quat_wxyz(d_rotvec.float())
+    new_q = F.normalize(quat_mul_wxyz(state.rotations.float(), d_q), dim=-1, eps=1e-6).to(state.rotations.dtype)
+
+    sh_delta = delta[..., 10:].view(b, n, sh_coeffs_count, 3)
+    sh_scale = torch.full((1, 1, sh_coeffs_count, 1), 0.10, device=delta.device, dtype=delta.dtype)
+    sh_scale[:, :, 0, :] = 0.25
+    new_sh = state.sh_coeffs + torch.tanh(sh_delta) * sh_scale
+
+    return GaussianState(
+        xyz=state.xyz + d_xyz,
+        log_scales=(state.log_scales + d_log_s).clamp(-20.0, 4.0),
+        rotations=new_q,
+        opacity_logits=(state.opacity_logits + d_opa).clamp(-8.0, 8.0),
+        sh_coeffs=new_sh,
+        features=next_rec,
+        keep_prob=None,
+        source_view_id=state.source_view_id,
+        is_newborn=None,
+    )
+
+
+class JointPoseUpdateHead(nn.Module):
+    """First-camera-anchored body-frame SE(3) pose head with global baseline-scale gauge fix.
+
+    Pre-registered bounds per step:
+      - rotation angle L2 norm:       <= 0.01 rad
+      - body-frame translation norm:  <= 0.005 * E
+    """
+
+    def __init__(
+        self,
+        in_dim: int,
+        max_rot_rad: float = 0.01,
+        max_trans_rel: float = 0.005,
+    ) -> None:
+        super().__init__()
+        self.max_rot_rad = max_rot_rad
+        self.max_trans_rel = max_trans_rel
+        self.net = nn.Sequential(
+            nn.LayerNorm(in_dim),
+            nn.Linear(in_dim, in_dim // 2),
+            nn.GELU(),
+            nn.Linear(in_dim // 2, 6),
+        )
+        nn.init.zeros_(self.net[-1].weight)
+        nn.init.zeros_(self.net[-1].bias)
+
+    def forward(
+        self,
+        view_tokens: torch.Tensor,         # (B, V, in_dim)
+        c2w: torch.Tensor,                 # (B, V, 4, 4)
+        scene_extent: torch.Tensor,        # (B, 1, 1)
+        init_max_cam_dist: torch.Tensor,   # (B, 1)
+        anchor_first_view: bool = True,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        raw = self.net(view_tokens)
+        d_rot = bound_vector_norm(raw[..., :3], self.max_rot_rad)
+        d_trans = bound_vector_norm(raw[..., 3:6], self.max_trans_rel * scene_extent)
+
+        if anchor_first_view and c2w.shape[1] > 0:
+            mask = torch.ones_like(d_rot[..., :1])
+            mask[:, 0, :] = 0.0
+            d_rot = d_rot * mask
+            d_trans = d_trans * mask
+
+        dR = axis_angle_to_matrix(d_rot.float())
+        R_cur = c2w.float()[..., :3, :3]
+        t_cur = c2w.float()[..., :3, 3]
+
+        R_new = torch.matmul(R_cur, dR)
+        t_new = t_cur + torch.matmul(R_cur, d_trans.float().unsqueeze(-1)).squeeze(-1)
+
+        # Constrain global camera baseline scale: max_i ||t_i - t_0|| == init_max_cam_dist
+        if anchor_first_view and c2w.shape[1] >= 2:
+            t0 = t_new[:, 0:1, :]
+            rel = t_new - t0
+            dists = torch.linalg.norm(rel[:, 1:, :], dim=-1)  # (B, V-1)
+            cur_max = dists.amax(dim=-1, keepdim=True)        # (B, 1)
+            valid_scale = (init_max_cam_dist > 1e-4) & (cur_max > 1e-6)
+            scale = torch.where(
+                valid_scale,
+                init_max_cam_dist / cur_max.clamp(min=1e-6),
+                torch.ones_like(cur_max),
+            )
+            t_new = t0 + rel * scale.unsqueeze(-1)
+
+        updated = c2w.float().clone()
+        updated[..., :3, :3] = R_new
+        updated[..., :3, 3] = t_new
+        delta_raw = torch.cat([d_rot, d_trans], dim=-1)
+        return updated.to(c2w.dtype), delta_raw
+# EVOLVE-BLOCK-END

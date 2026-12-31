@@ -56,23 +56,40 @@ def align_gt_to_pred_sim3(
     plus closed-form least-squares scale and translation on camera centers.
     Completely immune to collinear-trajectory roll ambiguity (e.g., straight-hallway
     RE10K clips where point-only Umeyama can flip upside down).
+
+    Differentiable & NaN-free wrt `c2w_pred_ctx`: uses exact SVD forward value `R_0`
+    paired with the exact first-order SO(3) Fréchet-mean tangent Jacobian around `R_0`
+    (completely avoiding singular-value degeneracy in `torch.linalg.svd` backward).
     """
+    from ..models.pose_refiner import axis_angle_to_matrix
+
     device = c2w_pred_ctx.device
     gt_ctx = c2w_gt_ctx.float().to(device)
     pr_ctx = c2w_pred_ctx.float().to(device)
     gt_tgt = c2w_gt_targets.float().to(device)
 
-    # 1. Exact roll-free global rotation from context camera orientations:
-    #    minimize sum_i || R_align @ R_gt_i - R_pred_i ||_F^2
-    M = torch.matmul(pr_ctx[:, :3, :3], gt_ctx[:, :3, :3].transpose(-1, -2)).sum(dim=0)
-    U, _, Vt = torch.linalg.svd(M)
-    D = torch.eye(3, device=device)
-    if torch.linalg.det(U @ Vt) < 0:
-        D[2, 2] = -1.0
-    R_align = U @ D @ Vt  # (3, 3)
+    # 1. Exact roll-free global rotation (detached SVD optimum) + NaN-free SO(3) tangent Jacobian
+    R_pr = pr_ctx[:, :3, :3]
+    R_gt = gt_ctx[:, :3, :3]
+    with torch.no_grad():
+        M = torch.matmul(R_pr, R_gt.transpose(-1, -2)).sum(dim=0)
+        U, _, Vt = torch.linalg.svd(M)
+        D = torch.eye(3, device=device, dtype=torch.float32)
+        if torch.linalg.det(U @ Vt) < 0:
+            D[2, 2] = -1.0
+        R0 = U @ D @ Vt  # (3, 3)
 
-    # 2. Closed-form optimal scale s > 0 and translation t on camera centers:
-    #    p_pred_i ~= s * (R_align @ p_gt_i) + t
+    if pr_ctx.requires_grad:
+        # Residual in R0's tangent frame: E_i = R0^T R_pr_i R_gt_i^T
+        E_rel = torch.matmul(R0.T.unsqueeze(0), torch.matmul(R_pr, R_gt.transpose(-1, -2)))
+        skew = 0.5 * (E_rel - E_rel.transpose(-1, -2))
+        omega = torch.stack([skew[:, 2, 1], skew[:, 0, 2], skew[:, 1, 0]], dim=-1).mean(dim=0)
+        d_omega = omega - omega.detach()
+        R_align = R0 @ axis_angle_to_matrix(d_omega)
+    else:
+        R_align = R0
+
+    # 2. Closed-form optimal scale s > 0 and translation t on camera centers (differentiable!)
     p_gt = gt_ctx[:, :3, 3]    # (V, 3)
     p_pr = pr_ctx[:, :3, 3]    # (V, 3)
     p_gt_rot = p_gt @ R_align.T
@@ -82,16 +99,19 @@ def align_gt_to_pred_sim3(
     s_c = p_gt_rot - mu_s
     d_c = p_pr - mu_d
     denom = (s_c * s_c).sum()
-    if denom < 1e-8:
-        scale = 1.0
+    if denom.detach().item() < 1e-8:
+        scale = torch.ones((), device=device, dtype=torch.float32)
     else:
-        scale = float(((d_c * s_c).sum() / denom).clamp(min=1e-4, max=1e4).item())
+        scale = ((d_c * s_c).sum() / denom.clamp(min=1e-8)).clamp(min=1e-4, max=1e4)
     t_align = (mu_d - scale * mu_s).squeeze(0)  # (3,)
 
-    # 3. Apply fixed Sim(3) transform to held-out GT target cameras
-    aligned = gt_tgt.clone()
-    aligned[:, :3, :3] = R_align.unsqueeze(0) @ gt_tgt[:, :3, :3]
-    aligned[:, :3, 3] = scale * (gt_tgt[:, :3, 3] @ R_align.T) + t_align.unsqueeze(0)
+    # 3. Apply Sim(3) transform to held-out GT target cameras (non-inplace for clean autograd)
+    R_tgt = R_align.unsqueeze(0) @ gt_tgt[:, :3, :3]
+    t_tgt = scale * (gt_tgt[:, :3, 3] @ R_align.T) + t_align.unsqueeze(0)
+    top = torch.cat([R_tgt, t_tgt.unsqueeze(-1)], dim=-1)  # (Vt, 3, 4)
+    bottom = torch.zeros((gt_tgt.shape[0], 1, 4), device=device, dtype=torch.float32)
+    bottom[:, 0, 3] = 1.0
+    aligned = torch.cat([top, bottom], dim=-2)
     return aligned.to(c2w_pred_ctx.dtype)
 
 

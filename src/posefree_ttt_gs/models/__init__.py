@@ -4,6 +4,8 @@ from .adaptive_gs import AdaptivePruneSpawn, GaussianState, SH_C0
 from .pipeline import PoseFreeTTTGS, PipelineOutput, compute_camera_rays
 from .pipeline_v2 import PoseFreeTTTGSv2
 from .pipeline_v3 import HierarchicalTrilinearSpatialTTT, JointViewStaticEncoder, LoopCarryState, PoseFreeTTTGSv3
+from .pipeline_v4 import LoopCarryStateV4, PoseFreeTTTGSv4
+from .v4_optimizer_core import JointPoseUpdateHead, RawFirstOrderGrads, SpatialGradPreconditioner
 
 __all__ = [
     "LargeChunkTTTLayer",
@@ -13,6 +15,10 @@ __all__ = [
     "HierarchicalTrilinearSpatialTTT",
     "JointViewStaticEncoder",
     "LoopCarryState",
+    "LoopCarryStateV4",
+    "JointPoseUpdateHead",
+    "RawFirstOrderGrads",
+    "SpatialGradPreconditioner",
     "PoseResidualRefiner",
     "axis_angle_to_matrix",
     "AdaptivePruneSpawn",
@@ -21,6 +27,7 @@ __all__ = [
     "PoseFreeTTTGS",
     "PoseFreeTTTGSv2",
     "PoseFreeTTTGSv3",
+    "PoseFreeTTTGSv4",
     "PipelineOutput",
     "compute_camera_rays",
 ]
