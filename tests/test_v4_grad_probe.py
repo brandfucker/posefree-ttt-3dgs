@@ -28,15 +28,16 @@ from posefree_ttt_gs.models.pose_refiner import axis_angle_to_matrix
 from posefree_ttt_gs.models.v4_optimizer_core import axis_angle_to_quat_wxyz, quat_mul_wxyz
 
 
-def _make_unsaturated_scene(device: torch.device, n_pts: int = 12, v: int = 3, h: int = 64, w: int = 64):
-    """Construct a clean, visible, strongly anisotropic, unsaturated scene with distinct depths
-    strictly inside the frustum (away from depth-sort flips, tile & clip boundaries)."""
+def _make_unsaturated_scene(device: torch.device, n_pts: int = 6, v: int = 3, h: int = 32, w: int = 32):
+    """Construct a clean, visible, strongly anisotropic, unsaturated multi-Gaussian scene
+    whose per-Gaussian alpha stays strictly above gsplat's 1/255 cutoff and strictly below
+    saturation across the frame (zero discrete cutoff/depth-flip artifacts)."""
     gen = torch.Generator(device="cpu").manual_seed(12345)
 
-    angles = torch.tensor([-0.22, 0.0, 0.22], dtype=torch.float32)[:v]
+    angles = torch.tensor([-0.15, 0.0, 0.15], dtype=torch.float32)[:v]
     c2w_list = []
     for ang in angles:
-        pos = torch.tensor([2.6 * math.sin(ang.item()), 0.12, -2.6 * math.cos(ang.item())])
+        pos = torch.tensor([2.5 * math.sin(ang.item()), 0.15, -2.5 * math.cos(ang.item())])
         fwd = F.normalize(-pos, dim=0)
         up_ref = torch.tensor([0.0, 1.0, 0.0])
         right = F.normalize(torch.linalg.cross(up_ref, fwd), dim=0)
@@ -49,22 +50,22 @@ def _make_unsaturated_scene(device: torch.device, n_pts: int = 12, v: int = 3, h
     c2w = torch.stack(c2w_list, dim=0).unsqueeze(0).to(device)  # (1, V, 4, 4)
 
     K = torch.tensor(
-        [[64.0, 0.0, w * 0.5], [0.0, 64.0, h * 0.5], [0.0, 0.0, 1.0]],
+        [[80.0, 0.0, w * 0.5], [0.0, 80.0, h * 0.5], [0.0, 0.0, 1.0]],
         dtype=torch.float32,
     ).view(1, 1, 3, 3).repeat(1, v, 1, 1).to(device)
 
-    # 12 strongly anisotropic Gaussians spaced cleanly in (x, y) and strictly separated in depth z
-    grid_x = torch.linspace(-0.55, 0.55, 4)
-    grid_y = torch.linspace(-0.45, 0.45, 3)
-    gx, gy = torch.meshgrid(grid_x, grid_y, indexing="ij")
-    gz = torch.linspace(-0.55, 0.55, n_pts)
-    xyz = torch.stack([gx.reshape(-1), gy.reshape(-1), gz], dim=-1).unsqueeze(0)
+    # 6 strongly anisotropic ellipsoids with well-separated depths & large support so
+    # every pixel stays strictly inside alpha >> 1/255 (no discrete 1/255 boundary crossings!)
+    gz = torch.linspace(-0.5, 0.5, n_pts)
+    gx = (torch.rand((n_pts,), generator=gen) - 0.5) * 0.25
+    gy = (torch.rand((n_pts,), generator=gen) - 0.5) * 0.25
+    xyz = torch.stack([gx, gy, gz], dim=-1).unsqueeze(0)
 
-    base_ls = torch.tensor([-1.15, -2.05, -1.55], dtype=torch.float32).view(1, 1, 3)
-    log_scales = base_ls + (torch.rand((1, n_pts, 3), generator=gen) - 0.5) * 0.2
-    rot_axis = (torch.rand((1, n_pts, 3), generator=gen) - 0.5) * 2.0
+    base_ls = torch.tensor([-0.35, -0.95, -0.65], dtype=torch.float32).view(1, 1, 3)
+    log_scales = base_ls + (torch.rand((1, n_pts, 3), generator=gen) - 0.5) * 0.15
+    rot_axis = (torch.rand((1, n_pts, 3), generator=gen) - 0.5) * 1.5
     rotations = F.normalize(axis_angle_to_quat_wxyz(rot_axis), dim=-1)
-    opacity_logits = (torch.rand((1, n_pts, 1), generator=gen) - 0.5) * 0.6
+    opacity_logits = torch.full((1, n_pts, 1), -1.1) + (torch.rand((1, n_pts, 1), generator=gen) - 0.5) * 0.4
     sh_coeffs = (torch.rand((1, n_pts, 1, 3), generator=gen) - 0.5) * 0.6
     features = torch.zeros((1, n_pts, 32), dtype=torch.float32)
 
