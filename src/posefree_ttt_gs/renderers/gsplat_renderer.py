@@ -43,6 +43,7 @@ class GsplatRenderer:
         width: int,
         exclude_source_view: bool = False,
         return_depth: bool = False,
+        clamp_output: bool = True,
     ):
         """Render RGB (B, V, 3, H, W), alpha (B, V, 1, H, W), and optionally expected camera-z depth."""
         from gsplat import rasterization
@@ -130,8 +131,13 @@ class GsplatRenderer:
                     rgbs_b.append(render_out.permute(0, 3, 1, 2))
                 alphas_b.append(render_alphas.permute(0, 3, 1, 2))
 
-        rgb = torch.stack(rgbs_b, dim=0).clamp(0.0, 1.0).to(state.xyz.dtype)
-        alpha = torch.stack(alphas_b, dim=0).clamp(0.0, 1.0).to(state.xyz.dtype)
+        rgb = torch.stack(rgbs_b, dim=0)
+        alpha = torch.stack(alphas_b, dim=0)
+        if clamp_output:
+            rgb = rgb.clamp(0.0, 1.0)
+            alpha = alpha.clamp(0.0, 1.0)
+        rgb = rgb.to(state.xyz.dtype)
+        alpha = alpha.to(state.xyz.dtype)
         if return_depth:
             depth = torch.stack(depths_b, dim=0).to(state.xyz.dtype)
             return rgb, alpha, depth

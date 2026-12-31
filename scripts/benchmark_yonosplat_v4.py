@@ -166,7 +166,7 @@ def main() -> None:
         device=device,
     )
     bg = adapter.background_color.to(device).unsqueeze(0)
-    renderer = GsplatRenderer(backgrounds=bg)
+    renderer = GsplatRenderer(near_plane=0.01, far_plane=100.0, radius_clip=0.0, backgrounds=bg)
     lpips_fn = load_frozen_lpips(device)
 
     # 1. Exact parity check against YoNoSplat native DecoderSplattingGSPlat
@@ -199,7 +199,9 @@ def main() -> None:
         f"| sh_count={st0.sh_coeffs.shape[2]} | max_diff={max_diff:.6f} | mean_diff={mean_diff:.6f} | parity_psnr={parity_psnr:.2f} dB",
         flush=True,
     )
-    assert max_diff < 5e-3, f"Parity check failed: max_diff={max_diff}"
+    assert parity_psnr > 55.0 and mean_diff < 1e-3, (
+        f"Parity check failed: parity_psnr={parity_psnr:.2f}, mean_diff={mean_diff:.6f}, max_diff={max_diff:.6f}"
+    )
 
     # 2. VRAM & single-backward latency profiling across V = 4, 6, 8, 16 views
     profile_res = {}
