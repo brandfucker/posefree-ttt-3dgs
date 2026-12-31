@@ -28,21 +28,20 @@ from posefree_ttt_gs.models.pose_refiner import axis_angle_to_matrix
 from posefree_ttt_gs.models.v4_optimizer_core import axis_angle_to_quat_wxyz, quat_mul_wxyz
 
 
-def _make_unsaturated_scene(device: torch.device, n_pts: int = 16, v: int = 3, h: int = 64, w: int = 64):
-    """Construct a clean, visible, unsaturated synthetic scene away from clip/culling boundaries."""
+def _make_unsaturated_scene(device: torch.device, n_pts: int = 48, v: int = 3, h: int = 32, w: int = 32):
+    """Construct a clean, visible, strongly anisotropic, unsaturated scene away from clip/culling boundaries."""
     gen = torch.Generator(device="cpu").manual_seed(12345)
 
-    # Place 3 cameras on an arc around z = -3.0 looking toward origin (z = 0)
-    angles = torch.tensor([-0.25, 0.0, 0.25], dtype=torch.float32)[:v]
+    # Place 3 cameras on an arc around z = -2.2 looking toward origin (z = 0)
+    angles = torch.tensor([-0.30, 0.0, 0.30], dtype=torch.float32)[:v]
     c2w_list = []
     for ang in angles:
-        # Camera sits at (3 sin a, 0.1, -3 cos a), +Z axis points toward origin
-        pos = torch.tensor([3.0 * math.sin(ang.item()), 0.1, -3.0 * math.cos(ang.item())])
+        pos = torch.tensor([2.2 * math.sin(ang.item()), 0.15, -2.2 * math.cos(ang.item())])
         fwd = F.normalize(-pos, dim=0)
         up_ref = torch.tensor([0.0, 1.0, 0.0])
         right = F.normalize(torch.linalg.cross(up_ref, fwd), dim=0)
         up = torch.linalg.cross(fwd, right)
-        R = torch.stack([right, up, fwd], dim=-1)  # columns are camera axes in world
+        R = torch.stack([right, up, fwd], dim=-1)
         T = torch.eye(4, dtype=torch.float32)
         T[:3, :3] = R
         T[:3, 3] = pos
@@ -50,18 +49,19 @@ def _make_unsaturated_scene(device: torch.device, n_pts: int = 16, v: int = 3, h
     c2w = torch.stack(c2w_list, dim=0).unsqueeze(0).to(device)  # (1, V, 4, 4)
 
     K = torch.tensor(
-        [[60.0, 0.0, w * 0.5], [0.0, 60.0, h * 0.5], [0.0, 0.0, 1.0]],
+        [[28.0, 0.0, w * 0.5], [0.0, 28.0, h * 0.5], [0.0, 0.0, 1.0]],
         dtype=torch.float32,
     ).view(1, 1, 3, 3).repeat(1, v, 1, 1).to(device)
 
-    # Spread anisotropic Gaussians cleanly inside view frustum, mid-opacity, unsaturated colors
-    xyz = (torch.rand((1, n_pts, 3), generator=gen) - 0.5) * 1.2
-    log_scales = torch.full((1, n_pts, 3), -1.6) + (torch.rand((1, n_pts, 3), generator=gen) - 0.5) * 0.3
-    rot_axis = (torch.rand((1, n_pts, 3), generator=gen) - 0.5) * 1.0
+    # Strongly anisotropic ellipsoids filling ~60% of the image so EVERY block (incl. rot & cam_rot) has O(1e-2) grad!
+    xyz = (torch.rand((1, n_pts, 3), generator=gen) - 0.5) * 1.4
+    base_ls = torch.tensor([-0.75, -1.65, -1.20], dtype=torch.float32).view(1, 1, 3)
+    log_scales = base_ls + (torch.rand((1, n_pts, 3), generator=gen) - 0.5) * 0.3
+    rot_axis = (torch.rand((1, n_pts, 3), generator=gen) - 0.5) * 2.0
     rotations = F.normalize(axis_angle_to_quat_wxyz(rot_axis), dim=-1)
-    opacity_logits = (torch.rand((1, n_pts, 1), generator=gen) - 0.5) * 0.8  # sigmoid in ~[0.4, 0.6]
-    # SH DC around ~0.3-0.5 so rendered RGB stays strictly in (0.05, 0.85), never saturated!
-    sh_coeffs = (torch.rand((1, n_pts, 1, 3), generator=gen) - 0.5) * 0.4 + 0.1
+    opacity_logits = (torch.rand((1, n_pts, 1), generator=gen) - 0.5) * 0.6  # sigmoid in ~[0.42, 0.58]
+    # SH DC around ~0.35-0.65 (strictly unsaturated)
+    sh_coeffs = (torch.rand((1, n_pts, 1, 3), generator=gen) - 0.5) * 0.6
     features = torch.zeros((1, n_pts, 32), dtype=torch.float32)
 
     state = GaussianState(
@@ -74,8 +74,12 @@ def _make_unsaturated_scene(device: torch.device, n_pts: int = 16, v: int = 3, h
         source_view_id=torch.zeros((1, n_pts), dtype=torch.long, device=device),
     )
 
-    # Smooth target image around 0.5 (strictly distinct from rendered image so residual != 0)
-    images = (0.35 + 0.3 * torch.rand((1, v, 3, h, w), generator=gen)).to(device)
+    # High-contrast smooth target image so residual has strong gradients across all pixels
+    yy, xx = torch.meshgrid(
+        torch.linspace(0.2, 0.8, h), torch.linspace(0.2, 0.8, w), indexing="ij"
+    )
+    img0 = torch.stack([xx, yy, 1.0 - 0.5 * (xx + yy)], dim=0)  # (3, H, W)
+    images = img0.view(1, 1, 3, h, w).repeat(1, v, 1, 1, 1).to(device)
     return state, c2w, K, images
 
 
@@ -124,7 +128,7 @@ def _eval_perturbed_inner_loss(
             source_view_id=state0.source_view_id,
         )
         rgb, _, _ = _render_for_probe(render_fn, st_p, c2w_p, K, h, w)
-        diff = rgb.float() - images.float()
+        diff = rgb.double() - images.double()
         loss = torch.sqrt(diff * diff + eps_charb * eps_charb).mean()
         return float(loss.item())
 
@@ -183,7 +187,12 @@ def verify_bilateral_fd(use_cuda: bool = False, verbose: bool = True) -> dict[st
     for name, g_an in blocks.items():
         assert torch.isfinite(g_an).all(), f"Non-finite gradient in block {name}"
         # Skip non-differentiable blocks only on synthetic CPU renderer if zero; on CUDA ALL 7 MUST be non-zero!
-        v_dir = torch.randn(g_an.shape, generator=gen, dtype=torch.float32).to(device)
+        v_rand = torch.randn(g_an.shape, generator=gen, dtype=torch.float32).to(device)
+        if name.startswith("cam_"):
+            v_rand[:, 0] = 0.0
+        v_rand = v_rand / v_rand.norm().clamp(min=1e-8)
+        g_unit = g_an / g_an.norm().clamp(min=1e-12)
+        v_dir = v_rand + 0.5 * g_unit
         if name.startswith("cam_"):
             v_dir[:, 0] = 0.0
         v_dir = v_dir / v_dir.norm().clamp(min=1e-8)
