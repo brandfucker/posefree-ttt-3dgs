@@ -129,6 +129,10 @@ class RE10KTorchDataset(Dataset):
         deterministic: bool = False,
         min_frame_gap: int = 20,
         max_frame_gap: int = 120,
+        skip_first: int = 0,
+        chunk_stride: int = 1,
+        chunk_offset: int = 0,
+        exclude_keys: Optional[set[str]] = None,
     ) -> None:
         super().__init__()
         self.chunk_dir = Path(chunk_dir)
@@ -143,13 +147,22 @@ class RE10KTorchDataset(Dataset):
         chunk_paths = sorted(self.chunk_dir.glob("*.torch"))
         if not chunk_paths:
             raise FileNotFoundError(f"No .torch chunks found in {self.chunk_dir}")
+        if chunk_stride > 1:
+            chunk_paths = chunk_paths[chunk_offset::chunk_stride]
 
         self.examples: list[dict] = []
         min_needed = num_context + num_target
+        seen_valid = 0
         for cp in chunk_paths:
             chunk = torch.load(cp, map_location="cpu", weights_only=False)
             for ex in chunk:
                 if len(ex["images"]) >= min_needed:
+                    if exclude_keys is not None and ex.get("key") in exclude_keys:
+                        continue
+                    if seen_valid < skip_first:
+                        seen_valid += 1
+                        continue
+                    seen_valid += 1
                     self.examples.append(ex)
                     if max_scenes is not None and len(self.examples) >= max_scenes:
                         break

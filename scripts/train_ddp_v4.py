@@ -334,6 +334,7 @@ def main() -> None:
     parser.add_argument("--val-scenes", type=int, default=200)
     parser.add_argument("--known-intrinsics", action="store_true")
     parser.add_argument("--random-tuples", action="store_true")
+    parser.add_argument("--shard-train-by-rank", action="store_true", help="Shard .torch train chunks across DDP ranks (~13GB/rank for all ~18k scenes!)")
     parser.add_argument("--lambda-lpips", type=float, default=0.05)
     parser.add_argument("--lambda-ctx", type=float, default=0.10, help="Self-supervised context photometric BA loss")
     parser.add_argument("--finetune-backbone", action="store_true", help="Stage-2 optimization-aware joint YoNoSplat fine-tuning")
@@ -356,43 +357,76 @@ def main() -> None:
         dist.barrier()
 
     # Load train + strictly disjoint val[val_offset : val_offset + val_scenes]
-    max_load = None if args.train_scenes == 0 else max(args.train_scenes, args.val_offset + args.val_scenes)
-    full_tr = RE10KTorchDataset(
-        args.data_root / "train",
-        image_height=args.height,
-        image_width=args.width,
-        num_context=args.num_context,
-        num_target=args.num_target,
-        max_scenes=max_load,
-        deterministic=(not args.random_tuples),
-    )
-    full_det = RE10KTorchDataset(
-        args.data_root / "train",
-        image_height=args.height,
-        image_width=args.width,
-        num_context=args.num_context,
-        num_target=args.num_target,
-        max_scenes=args.val_offset + args.val_scenes,
-        deterministic=True,
-    )
-
-    val_indices = list(range(args.val_offset, min(args.val_offset + args.val_scenes, len(full_det))))
-    val_set = set(val_indices)
-    if args.train_scenes == 0:
-        tr_indices = [i for i in range(len(full_tr)) if i not in val_set]
+    if args.shard_train_by_rank:
+        val_ds = RE10KTorchDataset(
+            args.data_root / "train",
+            image_height=args.height,
+            image_width=args.width,
+            num_context=args.num_context,
+            num_target=args.num_target,
+            skip_first=args.val_offset,
+            max_scenes=args.val_scenes,
+            deterministic=True,
+        )
+        val_keys = {ex.get("key") for ex in val_ds.examples if ex.get("key") is not None}
+        per_rank_cap = None if args.train_scenes == 0 else max(1, args.train_scenes // max(1, world_size))
+        train_ds = RE10KTorchDataset(
+            args.data_root / "train",
+            image_height=args.height,
+            image_width=args.width,
+            num_context=args.num_context,
+            num_target=args.num_target,
+            max_scenes=per_rank_cap,
+            deterministic=(not args.random_tuples),
+            chunk_stride=max(1, world_size),
+            chunk_offset=rank,
+            exclude_keys=val_keys,
+        )
+        rng_local = np.random.default_rng(args.seed + 1009 * rank)
+        local_manifest: list[int] = []
+        while len(local_manifest) < args.steps:
+            local_manifest.extend(rng_local.permutation(len(train_ds)).tolist())
+        rank_manifest = np.array(local_manifest[: args.steps], dtype=np.int64)
+        manifest_2d = None
     else:
-        tr_indices = [i for i in range(min(args.train_scenes, len(full_tr))) if i not in val_set]
+        max_load = None if args.train_scenes == 0 else max(args.train_scenes, args.val_offset + args.val_scenes)
+        full_tr = RE10KTorchDataset(
+            args.data_root / "train",
+            image_height=args.height,
+            image_width=args.width,
+            num_context=args.num_context,
+            num_target=args.num_target,
+            max_scenes=max_load,
+            deterministic=(not args.random_tuples),
+        )
+        full_det = RE10KTorchDataset(
+            args.data_root / "train",
+            image_height=args.height,
+            image_width=args.width,
+            num_context=args.num_context,
+            num_target=args.num_target,
+            max_scenes=args.val_offset + args.val_scenes,
+            deterministic=True,
+        )
 
-    train_ds = Subset(full_tr, tr_indices)
-    val_ds = Subset(full_det, val_indices)
+        val_indices = list(range(args.val_offset, min(args.val_offset + args.val_scenes, len(full_det))))
+        val_set = set(val_indices)
+        if args.train_scenes == 0:
+            tr_indices = [i for i in range(len(full_tr)) if i not in val_set]
+        else:
+            tr_indices = [i for i in range(min(args.train_scenes, len(full_tr))) if i not in val_set]
 
-    # Global deterministic scene manifest shared across ON and OFF arms!
-    rng = np.random.default_rng(args.seed)
-    manifest: list[int] = []
-    total_draws = args.steps * world_size
-    while len(manifest) < total_draws:
-        manifest.extend(rng.permutation(len(train_ds)).tolist())
-    manifest_2d = np.array(manifest[:total_draws], dtype=np.int64).reshape(args.steps, world_size)
+        train_ds = Subset(full_tr, tr_indices)
+        val_ds = Subset(full_det, val_indices)
+
+        # Global deterministic scene manifest shared across ON and OFF arms!
+        rng = np.random.default_rng(args.seed)
+        manifest: list[int] = []
+        total_draws = args.steps * world_size
+        while len(manifest) < total_draws:
+            manifest.extend(rng.permutation(len(train_ds)).tolist())
+        manifest_2d = np.array(manifest[:total_draws], dtype=np.int64).reshape(args.steps, world_size)
+        rank_manifest = None
 
     lpips_fn = load_frozen_lpips(device)
     adapter = YoNoSplatAdapter(
@@ -539,7 +573,7 @@ def main() -> None:
     torch.cuda.reset_peak_memory_stats(device)
 
     for step_idx in range(1, args.steps + 1):
-        ds_idx = int(manifest_2d[step_idx - 1, rank])
+        ds_idx = int(rank_manifest[step_idx - 1]) if rank_manifest is not None else int(manifest_2d[step_idx - 1, rank])
         item = train_ds[ds_idx]
         model.train()
 
