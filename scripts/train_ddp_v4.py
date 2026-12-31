@@ -533,12 +533,12 @@ def main() -> None:
 
     if args.finetune_backbone and bb_params:
         param_groups = [
-            {"params": list(model.parameters()), "lr": args.lr},
-            {"params": bb_params, "lr": args.backbone_lr},
+            {"params": list(model.parameters()), "lr": args.lr, "weight_decay": 0.01},
+            {"params": bb_params, "lr": args.backbone_lr, "weight_decay": 0.0},
         ]
     else:
-        param_groups = [{"params": list(model.parameters()), "lr": args.lr}]
-    optimizer = torch.optim.AdamW(param_groups, lr=args.lr, weight_decay=0.01)
+        param_groups = [{"params": list(model.parameters()), "lr": args.lr, "weight_decay": 0.01}]
+    optimizer = torch.optim.AdamW(param_groups, lr=args.lr)
 
     def lr_lambda(step_0: int) -> float:
         if step_0 < args.warmup_steps:
@@ -659,12 +659,15 @@ def main() -> None:
                 pred_ctx, _ = renderer(carry_next.state, carry_next.c2w, pix_k0, h, w, exclude_source_view=False)
                 ctx_loss = F.mse_loss(pred_ctx.float().clamp(0.0, 1.0), ctx_gt_f)
 
-            # Diff3R-style k=0 anchor loss on Window 1 during joint backbone fine-tuning (prevents k=0 collapse!)
+            # Diff3R-style k=0 anchor loss (MSE + LPIPS) on Window 1 during joint fine-tuning (prevents k=0 drift!)
             k0_loss = torch.zeros((), device=device, dtype=torch.float32)
             if args.finetune_backbone and w_idx == 0 and args.lambda_proxy_k0 > 0.0:
                 tgt_c2w_0 = align_gt_to_pred_sim3(ctx_c2w_gt, c2w0[0], tgt_c2w_gt).unsqueeze(0)
                 pred_0, _ = renderer(state0, tgt_c2w_0, tgt_k, h, w, exclude_source_view=False)
-                k0_loss = F.mse_loss(pred_0.float().clamp(0.0, 1.0), gt_f)
+                pred_0f = pred_0.float().clamp(0.0, 1.0)
+                k0_mse = F.mse_loss(pred_0f, gt_f)
+                k0_lp = lpips_fn(pred_0f.view(vt, 3, h, w) * 2.0 - 1.0, gt_f.view(vt, 3, h, w) * 2.0 - 1.0).mean()
+                k0_loss = k0_mse + args.lambda_lpips * k0_lp
 
             win_loss = (
                 (1.0 / float(len(windows))) * (win_mse + args.lambda_lpips * lp_val + args.lambda_ctx * ctx_loss)
