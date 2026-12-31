@@ -280,12 +280,7 @@ class YoNoSplatAdapter(nn.Module):
             self.encoder.backbone.encoder.eval()
         try:
             ctx_dict = {"image": images_01.float(), "intrinsics": norm_k_in.clone()}
-            with torch.amp.autocast(
-                device_type=images_01.device.type,
-                dtype=torch.bfloat16,
-                enabled=(images_01.device.type == "cuda"),
-            ):
-                gaussians = self.encoder(ctx_dict, global_step=1_000_000, visualization_dump=vis_dump)
+            gaussians = self.encoder(ctx_dict, global_step=1_000_000, visualization_dump=vis_dump)
         finally:
             self.encoder.eval()
             handle.remove()
@@ -401,23 +396,11 @@ class YoNoSplatAdapter(nn.Module):
 
         handle = self.encoder.backbone.register_forward_hook(_hook)
         vis_dump: dict = {}
-        # Keep EncoderYoNoSplat in eval() so pose_free NEVER triggers GT-pose scheduled sampling,
-        # and keep frozen DINOv2 encoder in eval() (no dropout). Only enable backbone.training
-        # when use_checkpoint=True so gradient checkpointing activates on unfrozen decoder blocks!
         self.encoder.eval()
-        if self.encoder.cfg.use_checkpoint:
-            self.encoder.backbone.training = True
-            self.encoder.backbone.encoder.eval()
         try:
             ctx_dict = {"image": images_01.float(), "intrinsics": norm_k_in.clone()}
-            with torch.amp.autocast(
-                device_type=images_01.device.type,
-                dtype=torch.bfloat16,
-                enabled=(images_01.device.type == "cuda"),
-            ):
-                gaussians = self.encoder(ctx_dict, global_step=1_000_000, visualization_dump=vis_dump)
+            gaussians = self.encoder(ctx_dict, global_step=0, visualization_dump=vis_dump)
         finally:
-            self.encoder.eval()
             handle.remove()
 
         hidden = captured["hidden"]  # (B*V, start_idx + Hp*Wp, C_agg)
