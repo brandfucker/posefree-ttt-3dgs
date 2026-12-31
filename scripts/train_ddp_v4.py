@@ -335,6 +335,7 @@ def main() -> None:
     parser.add_argument("--known-intrinsics", action="store_true")
     parser.add_argument("--random-tuples", action="store_true")
     parser.add_argument("--lambda-lpips", type=float, default=0.05)
+    parser.add_argument("--lambda-ctx", type=float, default=0.10, help="Self-supervised context photometric BA loss")
     parser.add_argument("--eval-only", action="store_true")
     parser.add_argument("--profile-latency", action="store_true")
     parser.add_argument("--seed", type=int, default=42)
@@ -540,11 +541,12 @@ def main() -> None:
         mse_log = 0.0
         lp_log = 0.0
 
-        # Pre-registered 2-window BPTT: 0.5 * (MSE + 0.05 * LPIPS) on unseen targets at steps 2 & 4
+        # 2-window truncated BPTT: supervise ALL steps (discounted MSE prevents sawtooth!)
+        # + window-end LPIPS + light self-supervised context photometric BA consistency!
         for w_steps in windows:
             with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=(device.type == "cuda")):
                 static_map = model.encode_static(ctx_imgs, native_feat)
-                carry_next, _ = model.run_window(
+                carry_next, aux = model.run_window(
                     images=ctx_imgs,
                     intrinsics=pix_k0,
                     static_map=static_map,
@@ -556,25 +558,47 @@ def main() -> None:
                     inference_final_only=True,
                 )
 
-            # Differentiable context-only Sim(3) alignment to refined c2w -> trains BOTH Gaussians & pose head!
-            tgt_c2w_aligned = align_gt_to_pred_sim3(ctx_c2w_gt, carry_next.c2w[0], tgt_c2w_gt).unsqueeze(0)
-            pred_tgt, _ = renderer(carry_next.state, tgt_c2w_aligned, tgt_k, h, w, exclude_source_view=False)
-            pred_f = pred_tgt.float().clamp(0.0, 1.0)
             gt_f = tgt_imgs.float()
+            ctx_gt_f = ctx_imgs.float()
+            st_list = aux["post_states"]
+            pose_list = aux["post_poses"]
+            n_st = len(st_list)
 
-            mse_val = F.mse_loss(pred_f, gt_f)
-            lp_val = lpips_fn(pred_f.view(vt, 3, h, w) * 2.0 - 1.0, gt_f.view(vt, 3, h, w) * 2.0 - 1.0).mean()
-            win_loss = (1.0 / float(len(windows))) * (mse_val + args.lambda_lpips * lp_val)
+            # Discounted all-step target MSE (0.35 on intermediate step, 0.65 on window end) -> monotonic k=1..4!
+            step_weights = [0.8 ** (n_st - 1 - si) for si in range(n_st)]
+            w_sum = sum(step_weights)
+            step_weights = [sw / w_sum for sw in step_weights]
+
+            win_mse = torch.zeros((), device=device, dtype=torch.float32)
+            pred_last_f = None
+            for si, (st_s, pose_s, sw) in enumerate(zip(st_list, pose_list, step_weights)):
+                tgt_c2w_s = align_gt_to_pred_sim3(ctx_c2w_gt, pose_s[0], tgt_c2w_gt).unsqueeze(0)
+                pred_s, _ = renderer(st_s, tgt_c2w_s, tgt_k, h, w, exclude_source_view=False)
+                pred_sf = pred_s.float().clamp(0.0, 1.0)
+                win_mse = win_mse + sw * F.mse_loss(pred_sf, gt_f)
+                if si == n_st - 1:
+                    pred_last_f = pred_sf
+
+            assert pred_last_f is not None
+            lp_val = lpips_fn(pred_last_f.view(vt, 3, h, w) * 2.0 - 1.0, gt_f.view(vt, 3, h, w) * 2.0 - 1.0).mean()
+
+            # Light self-supervised context photometric BA term at window end (direct camera pose gradient!)
+            ctx_loss = torch.zeros((), device=device, dtype=torch.float32)
+            if args.lambda_ctx > 0.0:
+                pred_ctx, _ = renderer(carry_next.state, carry_next.c2w, pix_k0, h, w, exclude_source_view=False)
+                ctx_loss = F.mse_loss(pred_ctx.float().clamp(0.0, 1.0), ctx_gt_f)
+
+            win_loss = (1.0 / float(len(windows))) * (win_mse + args.lambda_lpips * lp_val + args.lambda_ctx * ctx_loss)
 
             assert torch.isfinite(win_loss), f"[rank {rank}] Non-finite loss at step {step_idx} on {scene_key}"
             win_loss.backward()
 
             total_loss_log += float(win_loss.detach().item())
-            mse_log = float(mse_val.detach().item())
+            mse_log = float(win_mse.detach().item())
             lp_log = float(lp_val.detach().item())
 
             carry = carry_next.detach()
-            del static_map, carry_next, pred_tgt, pred_f, win_loss, mse_val, lp_val
+            del static_map, aux, carry_next, pred_last_f, win_loss, win_mse, lp_val, ctx_loss
 
         _allreduce_grads(model)
         torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)

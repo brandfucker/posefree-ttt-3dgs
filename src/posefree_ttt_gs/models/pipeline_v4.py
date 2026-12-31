@@ -36,11 +36,13 @@ from .pose_refiner import axis_angle_to_matrix
 from .v4_optimizer_core import (
     DecoupledAttributeDeltaHead,
     JointPoseUpdateHead,
+    OptimizerMomentState,
     RawFirstOrderGrads,
     SpatialGradPreconditioner,
     apply_bounded_gaussian_update,
     axis_angle_to_quat_wxyz,
-    normalize_first_order_grads,
+    init_moment_state,
+    normalize_and_accumulate_grads,
     quat_mul_wxyz,
     trilinear_indices_and_weights,
 )
@@ -101,6 +103,7 @@ class LoopCarryStateV4:
     state: GaussianState
     c2w: torch.Tensor
     fast_weights: tuple[torch.Tensor, torch.Tensor]
+    moments: OptimizerMomentState
     scene_min: torch.Tensor
     scene_scale: torch.Tensor
     scene_extent: torch.Tensor
@@ -122,6 +125,7 @@ class LoopCarryStateV4:
             ),
             c2w=self.c2w.detach(),
             fast_weights=(self.fast_weights[0].detach(), self.fast_weights[1].detach()),
+            moments=self.moments.detach(),
             scene_min=self.scene_min.detach(),
             scene_scale=self.scene_scale.detach(),
             scene_extent=self.scene_extent.detach(),
@@ -209,8 +213,8 @@ class PoseFreeTTTGSv4(nn.Module):
 
         # 4. OpenEvolve-isolated 3D spatial gradient preconditioner (direct + 8^3 & 16^3 Conv3d)
         self.grad_precond = SpatialGradPreconditioner(
-            gs_grad_in_dim=20,
-            cam_grad_in_dim=8,
+            gs_grad_in_dim=34,
+            cam_grad_in_dim=14,
             grad_dim=grad_dim,
             cam_grad_dim=cam_grad_dim,
             coarse_res=coarse_res,
@@ -219,8 +223,8 @@ class PoseFreeTTTGSv4(nn.Module):
 
         # 5. Per-Gaussian fusion & zero-initialized decoupled per-attribute tangent delta heads
         # Input: rec(32) + coarse_mem(128) + fine_mem(128) + direct_obs(102) + attr(14)
-        #        + gs_grad_direct(32) + coarse_grad_gs(32) + fine_grad_gs(32) + grad_disagree(32) = 532
-        in_fuse = rec_dim + mem_dim * 2 + (self.sample_dim + 2) + 14 + grad_dim * 4
+        #        + gs_grad_direct(32) + coarse_grad_gs(32) + fine_grad_gs(32) + grad_disagree(32) + step_code(2) = 534
+        in_fuse = rec_dim + mem_dim * 2 + (self.sample_dim + 2) + 14 + grad_dim * 4 + 2
         self.gs_norm = nn.LayerNorm(in_fuse, elementwise_affine=False)
         self.gs_fuse = nn.Sequential(
             nn.Linear(in_fuse, 96, bias=False),
@@ -229,15 +233,15 @@ class PoseFreeTTTGSv4(nn.Module):
             nn.GELU(),
         )
         self.gs_rec_head = nn.Linear(96, rec_dim, bias=False)
-        # Decoupled per-attribute zero-init MLP heads with direct per-block gradient highways
+        # Decoupled per-attribute zero-init MLP heads with direct trust-region descent skips
         self.delta_dim = 10 + 3 * sh_coeffs_count
         self.gs_delta_head = DecoupledAttributeDeltaHead(
             feat_dim=96, hidden_dim=48, sh_coeffs_count=sh_coeffs_count
         )
 
-        # 6. Joint pose update head (takes [v_sum_c(128), cam_grad_emb(32)] = 160)
+        # 6. Joint pose update head (takes [v_sum_c(128), cam_grad_emb(32), step_code(2)] = 162)
         self.pose_refiner = (
-            JointPoseUpdateHead(in_dim=mem_dim + cam_grad_dim, max_rot_rad=0.01, max_trans_rel=0.005)
+            JointPoseUpdateHead(in_dim=mem_dim + cam_grad_dim + 2, max_rot_rad=0.01, max_trans_rel=0.005)
             if enable_pose_refiner
             else None
         )
@@ -300,10 +304,12 @@ class PoseFreeTTTGSv4(nn.Module):
         scene_min, scene_scale, scene_extent = self._compute_scene_bounds(st0.xyz)
         init_max_cam_dist = self._compute_init_max_cam_dist(init_c2w)
         fw0 = self.grid_ttt.init_state(b, device)
+        mom0 = init_moment_state(b, n, init_c2w.shape[1], device)
         return LoopCarryStateV4(
             state=st0,
             c2w=init_c2w,
             fast_weights=fw0,
+            moments=mom0,
             scene_min=scene_min,
             scene_scale=scene_scale,
             scene_extent=scene_extent,
@@ -554,15 +560,16 @@ class PoseFreeTTTGSv4(nn.Module):
         coarse_grad_grid: torch.Tensor,  # (B, C_c, 32)
         fine_grad_grid: torch.Tensor,    # (B, C_f, 32)
         gs_grad_direct: torch.Tensor,    # (B, N, 32)
-        gs_grad_feat: torch.Tensor,      # (B, N, 20) raw normalized grad blocks for direct attribute highways
+        gs_grad_feat: torch.Tensor,      # (B, N, 34)
+        gs_adam_dir: torch.Tensor,       # (B, N, 14)
         direct_obs: torch.Tensor,        # (B, N, 102)
+        step_code: torch.Tensor,         # (B, 1, 2) [step_frac, 1 - step_frac]
         scene_min: torch.Tensor,
         scene_scale: torch.Tensor,
         scene_extent: torch.Tensor,
     ) -> GaussianState:
-        # Concatenate memory readout + preconditioned grad grid so each grid is interpolated ONCE!
-        coarse_cat = torch.cat([coarse_read, coarse_grad_grid], dim=-1)  # (B, C_c, 160)
-        fine_cat = torch.cat([fine_read, fine_grad_grid], dim=-1)        # (B, C_f, 160)
+        coarse_cat = torch.cat([coarse_read, coarse_grad_grid], dim=-1)
+        fine_cat = torch.cat([fine_read, fine_grad_grid], dim=-1)
 
         coarse_gs = self.grid_ttt.interpolate_to_gaussians(
             coarse_cat, state.xyz, scene_min, scene_scale, self.grid_ttt.coarse_res, self.chunk_size
@@ -571,11 +578,12 @@ class PoseFreeTTTGSv4(nn.Module):
             fine_cat, state.xyz, scene_min, scene_scale, self.grid_ttt.fine_res, self.chunk_size
         )
 
-        _, n, _ = state.xyz.shape
+        b, n, _ = state.xyz.shape
         next_rec_chunks = []
         delta_chunks = []
         for start in range(0, n, self.chunk_size):
             end = min(start + self.chunk_size, n)
+            m = end - start
             attr = torch.cat(
                 [
                     state.xyz[:, start:end],
@@ -586,11 +594,10 @@ class PoseFreeTTTGSv4(nn.Module):
                 ],
                 dim=-1,
             )  # (B, M, 14)
-            # 3D neighborhood gradient disagreement (direct point grad - fine 3D grid consensus):
-            # exposes single-view overfitting outliers for learned trust-region damping!
             g_dir_m = gs_grad_direct[:, start:end]
             g_fine_m = fine_gs[:, start:end, self.mem_dim:]
             g_disagree_m = g_dir_m - g_fine_m
+            sc_m = step_code.expand(b, m, 2)
             inp = torch.cat(
                 [
                     state.features[:, start:end],
@@ -600,12 +607,15 @@ class PoseFreeTTTGSv4(nn.Module):
                     g_disagree_m,
                     direct_obs[:, start:end],
                     attr,
+                    sc_m,
                 ],
                 dim=-1,
-            )  # (B, M, 532)
+            )  # (B, M, 534)
             h = self.gs_fuse(self.gs_norm(inp))
             next_rec_chunks.append(state.features[:, start:end] + self.gs_rec_head(h))
-            delta_chunks.append(self.gs_delta_head(h, gs_grad_feat[:, start:end]))
+            delta_chunks.append(
+                self.gs_delta_head(h, gs_grad_feat[:, start:end], gs_adam_dir[:, start:end])
+            )
 
         next_rec = torch.cat(next_rec_chunks, dim=1)
         delta = torch.cat(delta_chunks, dim=1)
@@ -638,6 +648,7 @@ class PoseFreeTTTGSv4(nn.Module):
         state = carry.state
         c2w = carry.c2w
         fw_c, fw_f = carry.fast_weights
+        moments = carry.moments
         scene_min = carry.scene_min
         scene_scale = carry.scene_scale
         scene_extent = carry.scene_extent
@@ -645,6 +656,8 @@ class PoseFreeTTTGSv4(nn.Module):
 
         post_obs_renders: list[torch.Tensor] = []
         post_target_renders: list[torch.Tensor] = []
+        post_states: list[GaussianState] = []
+        post_poses: list[torch.Tensor] = []
         pose_deltas: list[torch.Tensor] = []
 
         for step_i in range(1, num_steps + 1):
@@ -682,11 +695,22 @@ class PoseFreeTTTGSv4(nn.Module):
             if fb_depth is None:
                 fb_depth = init_depth if init_depth is not None else torch.zeros_like(fb_alpha)
 
-            # 2. Per-block RMS normalization + 1-bit ON/OFF switch
-            gs_grad_feat, cam_grad_feat, gs_active = normalize_first_order_grads(
-                raw_grads, use_grad_probe=self.use_grad_probe, out_dtype=dtype
+            # 2. Per-block RMS normalization + Adam moments + 1-bit ON/OFF switch
+            (
+                gs_grad_feat,
+                gs_adam_dir,
+                cam_grad_feat,
+                cam_adam_dir,
+                gs_active,
+                moments,
+            ) = normalize_and_accumulate_grads(
+                raw_grads, moments, use_grad_probe=self.use_grad_probe, out_dtype=dtype
             )
             cam_grad_emb = self.grad_precond.encode_camera_grads(cam_grad_feat)  # (B, V, 32)
+            step_frac = min(1.0, float(moments.step) / float(max(1, self.num_loops)))
+            step_code = torch.tensor(
+                [[[step_frac, 1.0 - step_frac]]], device=images.device, dtype=dtype
+            ).expand(b, 1, 2)
 
             # 3. Dynamic residual features (with Plucker rays + depth) + 3D->2D sampling & two-scale trilinear grid splat
             residual = (images - fb_rgb).detach()
@@ -759,7 +783,9 @@ class PoseFreeTTTGSv4(nn.Module):
                     f_grad_grid,
                     gs_grad_direct,
                     gs_grad_feat,
+                    gs_adam_dir,
                     direct_obs,
+                    step_code,
                     scene_min,
                     scene_scale,
                     scene_extent,
@@ -768,15 +794,20 @@ class PoseFreeTTTGSv4(nn.Module):
             else:
                 state = self._update_gaussians_chunked(
                     state, c_read, f_read, c_grad_grid, f_grad_grid,
-                    gs_grad_direct, gs_grad_feat, direct_obs, scene_min, scene_scale, scene_extent,
+                    gs_grad_direct, gs_grad_feat, gs_adam_dir, direct_obs, step_code,
+                    scene_min, scene_scale, scene_extent,
                 )
 
             if self.pose_refiner is not None:
-                pose_tokens = torch.cat([v_sum_c, cam_grad_emb], dim=-1)  # (B, V, 160)
+                sc_v = step_code.expand(b, v, 2)
+                pose_tokens = torch.cat([v_sum_c, cam_grad_emb, sc_v], dim=-1)  # (B, V, 162)
                 c2w, d_pose = self.pose_refiner(
-                    pose_tokens, pose_snap, scene_extent, init_max_cam_dist, anchor_first_view=True
+                    pose_tokens, cam_adam_dir, pose_snap, scene_extent, init_max_cam_dist, anchor_first_view=True
                 )
                 pose_deltas.append(d_pose)
+
+            post_states.append(state)
+            post_poses.append(c2w)
 
             # 7. Post-update renders (only final step if `inference_final_only=True`)
             is_last = step_i == num_steps
@@ -794,6 +825,7 @@ class PoseFreeTTTGSv4(nn.Module):
             state=state,
             c2w=c2w,
             fast_weights=(fw_c, fw_f),
+            moments=moments,
             scene_min=scene_min,
             scene_scale=scene_scale,
             scene_extent=scene_extent,
@@ -802,6 +834,8 @@ class PoseFreeTTTGSv4(nn.Module):
         aux = {
             "post_obs_renders": post_obs_renders,
             "post_target_renders": post_target_renders,
+            "post_states": post_states,
+            "post_poses": post_poses,
             "pose_deltas": pose_deltas,
         }
         return next_carry, aux

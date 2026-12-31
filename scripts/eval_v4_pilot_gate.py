@@ -101,12 +101,12 @@ def main() -> None:
     adam_ok = True
     if args.baseline_json is not None and args.baseline_json.exists():
         base = json.loads(args.baseline_json.read_text())
-        adam_recs = base.get("adam200_per_scene", [])
+        adam_recs = base.get("adam_per_scene") or base.get("adam200_per_scene") or []
         adam_map = {r["scene"]: r for r in adam_recs}
         common_adam = sorted(set(on_map.keys()) & set(adam_map.keys()))
         if common_adam:
             p_on_a = np.array([on_map[s][key]["psnr"] for s in common_adam])
-            p_adam = np.array([adam_map[s]["adam200"]["psnr"] for s in common_adam])
+            p_adam = np.array([adam_map[s]["psnr"] if "psnr" in adam_map[s] else adam_map[s]["adam200"]["psnr"] for s in common_adam])
             b_adam = paired_bootstrap(p_on_a - p_adam)
             report["paired_bootstrap"]["on_minus_adam200_psnr"] = b_adam
             report["means"]["adam200_psnr_subset"] = round(float(p_adam.mean()), 4)
