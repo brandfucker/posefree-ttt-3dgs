@@ -89,10 +89,11 @@ def compute_auc(errors_deg: list[float], thresholds=(5.0, 10.0, 20.0)) -> dict[s
         if len(inliers) == 0:
             out[f"auc@{int(th)}"] = 0.0
             continue
-        # Standard trapezoidal AUC over cumulative error curve up to threshold
+        # Standard trapezoidal AUC over cumulative error curve up to threshold (NumPy 1.x & 2.x compatible)
         xs = np.concatenate([[0.0], inliers, [th]])
         ys = np.concatenate([[0.0], np.arange(1, len(inliers) + 1) / float(n), [len(inliers) / float(n)]])
-        out[f"auc@{int(th)}"] = round(float(np.trapz(ys, xs) / th), 4)
+        trapz_fn = getattr(np, "trapezoid", getattr(np, "trapz", None))
+        out[f"auc@{int(th)}"] = round(float(trapz_fn(ys, xs) / th), 4)
     return out
 
 
@@ -350,6 +351,7 @@ def main() -> None:
     results = {"ckpt": str(args.ckpt), "has_joint_backbone": has_joint_bb, "evals": {}}
     eval_ks = tuple(args.eval_ks)
 
+    args.out_json.parent.mkdir(parents=True, exist_ok=True)
     for ds_name, ds in (("RE10K-278", re10k_ds), ("ACID-99-ZeroShot", acid_ds)):
         for known_k in (False, True):
             tag = f"{ds_name}_{'knownK' if known_k else 'predK'}_noEPA"
@@ -357,12 +359,14 @@ def main() -> None:
                 ds_name, adapter, base_adapter, model, renderer, ds, device, lpips_fn,
                 eval_ks=eval_ks, use_known_k=known_k, run_epa=False,
             )["summary"]
+            args.out_json.write_text(json.dumps(results, indent=2))
             if args.run_epa:
                 tag_e = f"{ds_name}_{'knownK' if known_k else 'predK'}_EPA"
                 results["evals"][tag_e] = eval_dataset(
                     ds_name, adapter, base_adapter, model, renderer, ds, device, lpips_fn,
                     eval_ks=(0, 4), use_known_k=known_k, run_epa=True, epa_iters=args.epa_iters,
                 )["summary"]
+                args.out_json.write_text(json.dumps(results, indent=2))
 
     if args.eval_views:
         results["multiview_scaling"] = {}
@@ -380,8 +384,8 @@ def main() -> None:
             mv_res["avg_wall_s_per_scene"] = round(dt / max(1, len(mv_ds)), 4)
             mv_res["peak_alloc_gb"] = round(torch.cuda.max_memory_allocated(device) / (1024 ** 3), 3)
             results["multiview_scaling"][f"V={nv}"] = mv_res
+            args.out_json.write_text(json.dumps(results, indent=2))
 
-    args.out_json.parent.mkdir(parents=True, exist_ok=True)
     args.out_json.write_text(json.dumps(results, indent=2))
     print(f"Saved complete paper evaluation tables to {args.out_json}", flush=True)
 
