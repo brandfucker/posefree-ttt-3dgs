@@ -34,6 +34,7 @@ from .pipeline_v3 import (
 )
 from .pose_refiner import axis_angle_to_matrix
 from .v4_optimizer_core import (
+    DecoupledAttributeDeltaHead,
     JointPoseUpdateHead,
     RawFirstOrderGrads,
     SpatialGradPreconditioner,
@@ -43,6 +44,33 @@ from .v4_optimizer_core import (
     quat_mul_wxyz,
     trilinear_indices_and_weights,
 )
+
+
+def _compute_plucker_rays(
+    c2w: torch.Tensor,         # (B, V, 4, 4)
+    intrinsics: torch.Tensor,  # (B, V, 3, 3) pixel-space K
+    height: int,
+    width: int,
+) -> torch.Tensor:
+    """Compute per-pixel Plucker ray maps `(B, V, 6, H, W)` = `[d, o x d]` in FP32."""
+    b, v = c2w.shape[:2]
+    device = c2w.device
+    with torch.no_grad():
+        ys = torch.arange(height, device=device, dtype=torch.float32) + 0.5
+        xs = torch.arange(width, device=device, dtype=torch.float32) + 0.5
+        yy, xx = torch.meshgrid(ys, xs, indexing="ij")  # (H, W)
+        ones = torch.ones_like(xx)
+        pix = torch.stack([xx, yy, ones], dim=-1).view(1, 1, height * width, 3)  # (1, 1, HW, 3)
+
+        K_inv = torch.linalg.inv(intrinsics.float())  # (B, V, 3, 3)
+        rays_cam = torch.matmul(pix, K_inv.transpose(-1, -2))  # (B, V, HW, 3)
+        R = c2w.float()[..., :3, :3]
+        o = c2w.float()[..., :3, 3]  # (B, V, 3)
+        d = F.normalize(torch.matmul(rays_cam, R.transpose(-1, -2)), dim=-1, eps=1e-6)  # (B, V, HW, 3)
+        o_exp = o.unsqueeze(2).expand_as(d)
+        m = torch.linalg.cross(o_exp, d, dim=-1)
+        plucker = torch.cat([d, m], dim=-1).view(b, v, height, width, 6).permute(0, 1, 4, 2, 3).contiguous()
+    return plucker
 
 
 def _render_for_probe(
@@ -159,9 +187,9 @@ class PoseFreeTTTGSv4(nn.Module):
             use_grad_checkpoint=use_grad_checkpoint,
         )
 
-        # 2. Per-loop dynamic residual encoder: [obs_rgb(3), signed_res(3), alpha(1), log_depth(1)] = 8 -> 32
+        # 2. Per-loop dynamic residual encoder: [obs_rgb(3), signed_res(3), alpha(1), log_depth(1), plucker(6)] = 14 -> 32
         self.dyn_encoder = nn.Sequential(
-            nn.Conv2d(8, 32, kernel_size=3, stride=2, padding=1, bias=False),
+            nn.Conv2d(14, 32, kernel_size=3, stride=2, padding=1, bias=False),
             nn.GELU(),
             nn.Conv2d(32, dyn_dim, kernel_size=3, stride=2, padding=1, bias=False),
             nn.GELU(),
@@ -189,10 +217,10 @@ class PoseFreeTTTGSv4(nn.Module):
             fine_res=fine_res,
         )
 
-        # 5. Per-Gaussian fusion & zero-initialized bounded tangent delta head
+        # 5. Per-Gaussian fusion & zero-initialized decoupled per-attribute tangent delta heads
         # Input: rec(32) + coarse_mem(128) + fine_mem(128) + direct_obs(102) + attr(14)
-        #        + gs_grad_direct(32) + coarse_grad_gs(32) + fine_grad_gs(32) = 500
-        in_fuse = rec_dim + mem_dim * 2 + (self.sample_dim + 2) + 14 + grad_dim * 3
+        #        + gs_grad_direct(32) + coarse_grad_gs(32) + fine_grad_gs(32) + grad_disagree(32) = 532
+        in_fuse = rec_dim + mem_dim * 2 + (self.sample_dim + 2) + 14 + grad_dim * 4
         self.gs_norm = nn.LayerNorm(in_fuse, elementwise_affine=False)
         self.gs_fuse = nn.Sequential(
             nn.Linear(in_fuse, 96, bias=False),
@@ -201,10 +229,11 @@ class PoseFreeTTTGSv4(nn.Module):
             nn.GELU(),
         )
         self.gs_rec_head = nn.Linear(96, rec_dim, bias=False)
-        # Tangent delta: xyz(3) + log_s(3) + rotvec(3) + opa(1) + SH(3*S)
+        # Decoupled per-attribute zero-init MLP heads with direct per-block gradient highways
         self.delta_dim = 10 + 3 * sh_coeffs_count
-        self.gs_delta_head = nn.Linear(96, self.delta_dim, bias=False)
-        nn.init.zeros_(self.gs_delta_head.weight)
+        self.gs_delta_head = DecoupledAttributeDeltaHead(
+            feat_dim=96, hidden_dim=48, sh_coeffs_count=sh_coeffs_count
+        )
 
         # 6. Joint pose update head (takes [v_sum_c(128), cam_grad_emb(32)] = 160)
         self.pose_refiner = (
@@ -525,6 +554,7 @@ class PoseFreeTTTGSv4(nn.Module):
         coarse_grad_grid: torch.Tensor,  # (B, C_c, 32)
         fine_grad_grid: torch.Tensor,    # (B, C_f, 32)
         gs_grad_direct: torch.Tensor,    # (B, N, 32)
+        gs_grad_feat: torch.Tensor,      # (B, N, 20) raw normalized grad blocks for direct attribute highways
         direct_obs: torch.Tensor,        # (B, N, 102)
         scene_min: torch.Tensor,
         scene_scale: torch.Tensor,
@@ -556,20 +586,26 @@ class PoseFreeTTTGSv4(nn.Module):
                 ],
                 dim=-1,
             )  # (B, M, 14)
+            # 3D neighborhood gradient disagreement (direct point grad - fine 3D grid consensus):
+            # exposes single-view overfitting outliers for learned trust-region damping!
+            g_dir_m = gs_grad_direct[:, start:end]
+            g_fine_m = fine_gs[:, start:end, self.mem_dim:]
+            g_disagree_m = g_dir_m - g_fine_m
             inp = torch.cat(
                 [
                     state.features[:, start:end],
                     coarse_gs[:, start:end],
                     fine_gs[:, start:end],
-                    gs_grad_direct[:, start:end],
+                    g_dir_m,
+                    g_disagree_m,
                     direct_obs[:, start:end],
                     attr,
                 ],
                 dim=-1,
-            )  # (B, M, 500)
+            )  # (B, M, 532)
             h = self.gs_fuse(self.gs_norm(inp))
             next_rec_chunks.append(state.features[:, start:end] + self.gs_rec_head(h))
-            delta_chunks.append(self.gs_delta_head(h))
+            delta_chunks.append(self.gs_delta_head(h, gs_grad_feat[:, start:end]))
 
         next_rec = torch.cat(next_rec_chunks, dim=1)
         delta = torch.cat(delta_chunks, dim=1)
@@ -652,11 +688,12 @@ class PoseFreeTTTGSv4(nn.Module):
             )
             cam_grad_emb = self.grad_precond.encode_camera_grads(cam_grad_feat)  # (B, V, 32)
 
-            # 3. Dynamic residual features + 3D->2D sampling & two-scale trilinear grid splat
+            # 3. Dynamic residual features (with Plucker rays + depth) + 3D->2D sampling & two-scale trilinear grid splat
             residual = (images - fb_rgb).detach()
             fb_alpha_d = fb_alpha.detach()
             log_depth = torch.log1p(fb_depth.detach().clamp(min=0.0, max=100.0))
-            dyn_in = torch.cat([images, residual, fb_alpha_d, log_depth], dim=2).view(b * v, 8, h, w)
+            plucker = _compute_plucker_rays(pose_snap.detach(), intrinsics, h, w).to(images.dtype)
+            dyn_in = torch.cat([images, residual, fb_alpha_d, log_depth, plucker], dim=2).view(b * v, 14, h, w)
             dyn_map = self.dyn_encoder(dyn_in)
             _, c_d, hd, wd = dyn_map.shape
             dyn_map = dyn_map.view(b, v, c_d, hd, wd)
@@ -721,6 +758,7 @@ class PoseFreeTTTGSv4(nn.Module):
                     c_grad_grid,
                     f_grad_grid,
                     gs_grad_direct,
+                    gs_grad_feat,
                     direct_obs,
                     scene_min,
                     scene_scale,
@@ -730,7 +768,7 @@ class PoseFreeTTTGSv4(nn.Module):
             else:
                 state = self._update_gaussians_chunked(
                     state, c_read, f_read, c_grad_grid, f_grad_grid,
-                    gs_grad_direct, direct_obs, scene_min, scene_scale, scene_extent,
+                    gs_grad_direct, gs_grad_feat, direct_obs, scene_min, scene_scale, scene_extent,
                 )
 
             if self.pose_refiner is not None:
