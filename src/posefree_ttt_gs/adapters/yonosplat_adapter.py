@@ -19,6 +19,7 @@ Preserves exact native YoNoSplat conventions verified against
 from __future__ import annotations
 
 import sys
+import types
 from pathlib import Path
 from typing import Optional
 
@@ -28,6 +29,29 @@ import torch.nn.functional as F
 
 from ..models.adaptive_gs import GaussianState
 from .anysplat_adapter import _install_blackwell_shims, denormalize_intrinsics
+
+
+def _install_unused_dgr_shim() -> None:
+    """Stub `diff_gaussian_rasterization` so YoNoSplat's unused CUDA decoder import doesn't fail.
+
+    YoNoSplat renders with `DecoderSplattingGSPlat` (`gsplat`), but `src/model/decoder/__init__.py`
+    eagerly imports `decoder_splatting_cuda.py` -> `diff_gaussian_rasterization`.
+    """
+    if "diff_gaussian_rasterization" not in sys.modules:
+        try:
+            import diff_gaussian_rasterization  # noqa: F401
+        except ImportError:
+            mod = types.ModuleType("diff_gaussian_rasterization")
+
+            class _UnavailableDGR:
+                def __init__(self, *args, **kwargs):
+                    raise RuntimeError(
+                        "diff_gaussian_rasterization is not installed; YoNoSplat uses gsplat."
+                    )
+
+            mod.GaussianRasterizationSettings = _UnavailableDGR
+            mod.GaussianRasterizer = _UnavailableDGR
+            sys.modules["diff_gaussian_rasterization"] = mod
 
 
 def _quat_xyzw_to_rotmat(q: torch.Tensor, eps: float = 1e-8) -> torch.Tensor:
@@ -95,6 +119,7 @@ class YoNoSplatAdapter(nn.Module):
     ) -> None:
         super().__init__()
         _install_blackwell_shims()
+        _install_unused_dgr_shim()
         self.yonosplat_repo = Path(yonosplat_repo).resolve()
         self.ckpt_path = Path(ckpt_path).resolve()
         self.use_predicted_intrinsics = use_predicted_intrinsics
