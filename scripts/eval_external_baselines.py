@@ -126,12 +126,6 @@ def main() -> None:
         import types
         if not hasattr(torch.jit, "script"):
             torch.jit.script = lambda fn, *a, **kw: fn
-        if "moviepy" not in sys.modules:
-            mp = types.ModuleType("moviepy")
-            mpe = types.ModuleType("moviepy.editor")
-            mp.editor = mpe
-            sys.modules["moviepy"] = mp
-            sys.modules["moviepy.editor"] = mpe
         if "addict" not in sys.modules:
             try:
                 import addict  # noqa: F401
@@ -147,12 +141,10 @@ def main() -> None:
                 ad = types.ModuleType("addict")
                 ad.Dict = _AttrDict
                 sys.modules["addict"] = ad
-        for _stub in ("plyfile", "trimesh", "evo", "evo.core", "evo.core.trajectory"):
-            if _stub not in sys.modules:
-                try:
-                    __import__(_stub)
-                except ImportError:
-                    sys.modules[_stub] = types.ModuleType(_stub)
+        # Stub unused export package (avoids moviepy/pycolmap/plyfile/trimesh/evo deps during inference)
+        exp_mod = types.ModuleType("depth_anything_3.utils.export")
+        exp_mod.export = lambda *a, **kw: None
+        sys.modules["depth_anything_3.utils.export"] = exp_mod
         sys.path.insert(0, str(Path("third_party/Depth-Anything-3/src").resolve()))
         from depth_anything_3.api import DepthAnything3
         da3 = DepthAnything3.from_pretrained("depth-anything/DA3-GIANT").to(device).eval()
