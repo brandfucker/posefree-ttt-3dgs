@@ -124,6 +124,8 @@ def main() -> None:
             return adapter.convert_to_state(g, p, h, w)
     elif args.method == "da3_giant":
         import types
+        if not hasattr(torch.jit, "script"):
+            torch.jit.script = lambda fn, *a, **kw: fn
         if "moviepy" not in sys.modules:
             mp = types.ModuleType("moviepy")
             mpe = types.ModuleType("moviepy.editor")
