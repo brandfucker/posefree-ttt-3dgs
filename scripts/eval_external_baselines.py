@@ -147,6 +147,7 @@ def main() -> None:
         sys.modules["depth_anything_3.utils.export"] = exp_mod
         pa_mod = types.ModuleType("depth_anything_3.utils.pose_align")
         pa_mod.align_poses_umeyama = lambda *a, **kw: None
+        pa_mod.batch_align_poses_umeyama = lambda *a, **kw: None
         sys.modules["depth_anything_3.utils.pose_align"] = pa_mod
         sys.path.insert(0, str(Path("third_party/Depth-Anything-3/src").resolve()))
         from depth_anything_3.api import DepthAnything3
