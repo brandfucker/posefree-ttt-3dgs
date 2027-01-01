@@ -98,7 +98,7 @@ def _eval_loop(name: str, infer_fn, renderer: GsplatRenderer, ds, device: torch.
 
 def main() -> None:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--method", choices=["anysplat", "da3_giant"], required=True)
+    parser.add_argument("--method", choices=["anysplat", "da3_giant", "worldmirror"], required=True)
     parser.add_argument("--re10k-test", type=Path, default=Path("data/re10k/test"))
     parser.add_argument("--acid-test", type=Path, default=Path("data/acid/test"))
     parser.add_argument("--height", type=int, default=280)
@@ -190,6 +190,40 @@ def main() -> None:
             sh = gs.harmonics.to(device).float().clone()
             if sh.ndim == 4 and sh.shape[2] == 3 and sh.shape[3] != 3:
                 sh = sh.permute(0, 1, 3, 2).contiguous()
+            state = GaussianState(
+                xyz=xyz, log_scales=torch.log(scales), rotations=rot,
+                opacity_logits=torch.logit(opa), sh_coeffs=sh,
+                features=torch.zeros((1, xyz.shape[1], 1), device=device),
+            )
+            return state, c2w, intr
+    elif args.method == "worldmirror":
+        wm_repo = str(Path("third_party/HunyuanWorld-Mirror").resolve())
+        if wm_repo not in sys.path:
+            sys.path.insert(0, wm_repo)
+        from src.models.models.worldmirror import WorldMirror
+        wm = WorldMirror.from_pretrained("tencent/HunyuanWorld-Mirror").to(device).eval()
+
+        def infer_fn(ctx_imgs, h, w):
+            views = {"img": ctx_imgs.float()}
+            with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+                preds = wm(views=views, cond_flags=[0, 0, 0])
+            sp = preds["splats"]
+            xyz = sp["means"].float().clone()
+            scales = sp["scales"].float().clamp(min=1e-8, max=50.0).clone()
+            rot = F.normalize(sp["quats"].float().clone(), dim=-1, eps=1e-6)
+            opa = sp["opacities"].float().clamp(1e-6, 1.0 - 1e-6).clone()
+            if opa.ndim == 2:
+                opa = opa.unsqueeze(-1)
+            if "sh" in sp and sp["sh"] is not None:
+                sh = sp["sh"].float().clone()
+                if sh.ndim == 3:
+                    sh = sh.unsqueeze(2)
+            else:
+                # RGB color in [0,1] -> DC SH0 = (rgb - 0.5) / 0.28209479177387814
+                rgb = sp["colors"].float().clone()
+                sh = ((rgb - 0.5) / 0.28209479177387814).unsqueeze(2)
+            c2w = preds["camera_poses"].float().clone()  # (1, V, 4, 4)
+            intr = preds["camera_intrs"].float().clone()  # (1, V, 3, 3)
             state = GaussianState(
                 xyz=xyz, log_scales=torch.log(scales), rotations=rot,
                 opacity_logits=torch.logit(opa), sh_coeffs=sh,
