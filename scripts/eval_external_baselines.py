@@ -123,6 +123,34 @@ def main() -> None:
             g, p = adapter.extract_native(ctx_imgs)
             return adapter.convert_to_state(g, p, h, w)
     elif args.method == "da3_giant":
+        import types
+        if "moviepy" not in sys.modules:
+            mp = types.ModuleType("moviepy")
+            mpe = types.ModuleType("moviepy.editor")
+            mp.editor = mpe
+            sys.modules["moviepy"] = mp
+            sys.modules["moviepy.editor"] = mpe
+        if "addict" not in sys.modules:
+            try:
+                import addict  # noqa: F401
+            except ImportError:
+                class _AttrDict(dict):
+                    def __getattr__(self, k):
+                        try:
+                            return self[k]
+                        except KeyError as e:
+                            raise AttributeError(k) from e
+                    def __setattr__(self, k, v):
+                        self[k] = v
+                ad = types.ModuleType("addict")
+                ad.Dict = _AttrDict
+                sys.modules["addict"] = ad
+        for _stub in ("plyfile", "trimesh", "evo", "evo.core", "evo.core.trajectory"):
+            if _stub not in sys.modules:
+                try:
+                    __import__(_stub)
+                except ImportError:
+                    sys.modules[_stub] = types.ModuleType(_stub)
         sys.path.insert(0, str(Path("third_party/Depth-Anything-3/src").resolve()))
         from depth_anything_3.api import DepthAnything3
         da3 = DepthAnything3.from_pretrained("depth-anything/DA3-GIANT").to(device).eval()
