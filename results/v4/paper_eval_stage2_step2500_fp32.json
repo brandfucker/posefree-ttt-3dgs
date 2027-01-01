@@ -1,0 +1,772 @@
+{
+  "ckpt": "outputs/v4_stage2_full/best_ckpt_on.pt",
+  "has_joint_backbone": true,
+  "evals": {
+    "RE10K-278_predK_noEPA": {
+      "dataset": "RE10K-278",
+      "n_scenes": 278,
+      "known_k": false,
+      "epa": false,
+      "loops": {
+        "k=0": {
+          "psnr": 25.8825,
+          "ssim": 0.8454,
+          "lpips": 0.0651,
+          "rre_deg": 0.9521,
+          "auc@5": 0.811,
+          "auc@10": 0.905,
+          "auc@20": 0.9525
+        },
+        "k=1": {
+          "psnr": 26.1189,
+          "ssim": 0.8481,
+          "lpips": 0.0637,
+          "rre_deg": 0.9509,
+          "auc@5": 0.8113,
+          "auc@10": 0.9051,
+          "auc@20": 0.9525
+        },
+        "k=2": {
+          "psnr": 26.2294,
+          "ssim": 0.8493,
+          "lpips": 0.0632,
+          "rre_deg": 0.9473,
+          "auc@5": 0.812,
+          "auc@10": 0.9055,
+          "auc@20": 0.9527
+        },
+        "k=4": {
+          "psnr": 26.3264,
+          "ssim": 0.8501,
+          "lpips": 0.0634,
+          "rre_deg": 0.9478,
+          "auc@5": 0.8119,
+          "auc@10": 0.9054,
+          "auc@20": 0.9527
+        },
+        "k=6": {
+          "psnr": 26.3249,
+          "ssim": 0.8496,
+          "lpips": 0.0638,
+          "rre_deg": 0.9459,
+          "auc@5": 0.8123,
+          "auc@10": 0.9056,
+          "auc@20": 0.9528
+        },
+        "k=8": {
+          "psnr": 26.2951,
+          "ssim": 0.8487,
+          "lpips": 0.0644,
+          "rre_deg": 0.9455,
+          "auc@5": 0.8124,
+          "auc@10": 0.9057,
+          "auc@20": 0.9528
+        }
+      },
+      "orig_yonosplat": {
+        "psnr": 25.6321,
+        "ssim": 0.8451,
+        "lpips": 0.074,
+        "rre_deg": 0.8565,
+        "auc@5": 0.8302,
+        "auc@10": 0.9146,
+        "auc@20": 0.9573
+      },
+      "paired_bootstrap_vs_yonosplat": {
+        "psnr": {
+          "n": 278,
+          "mean": 0.6943,
+          "ci95_lo": 0.5291,
+          "ci95_hi": 0.8848,
+          "win_rate_pct": 74.82
+        },
+        "lpips": {
+          "n": 278,
+          "mean": -0.0107,
+          "ci95_lo": -0.0132,
+          "ci95_hi": -0.0086,
+          "win_rate_pct": 6.47
+        }
+      }
+    },
+    "RE10K-278_predK_EPA": {
+      "dataset": "RE10K-278",
+      "n_scenes": 278,
+      "known_k": false,
+      "epa": true,
+      "loops": {
+        "k=0": {
+          "psnr": 29.2712,
+          "ssim": 0.9217,
+          "lpips": 0.0478,
+          "rre_deg": 0.9521,
+          "auc@5": 0.811,
+          "auc@10": 0.905,
+          "auc@20": 0.9525
+        },
+        "k=4": {
+          "psnr": 30.2316,
+          "ssim": 0.9281,
+          "lpips": 0.0452,
+          "rre_deg": 0.9478,
+          "auc@5": 0.8119,
+          "auc@10": 0.9054,
+          "auc@20": 0.9527
+        }
+      },
+      "orig_yonosplat": {
+        "psnr": 28.8888,
+        "ssim": 0.9211,
+        "lpips": 0.0568,
+        "rre_deg": 0.8565,
+        "auc@5": 0.8302,
+        "auc@10": 0.9146,
+        "auc@20": 0.9573
+      },
+      "paired_bootstrap_vs_yonosplat": {
+        "psnr": {
+          "n": 278,
+          "mean": 1.3428,
+          "ci95_lo": 1.153,
+          "ci95_hi": 1.5544,
+          "win_rate_pct": 92.09
+        },
+        "lpips": {
+          "n": 278,
+          "mean": -0.0116,
+          "ci95_lo": -0.0142,
+          "ci95_hi": -0.0094,
+          "win_rate_pct": 6.12
+        }
+      }
+    },
+    "RE10K-278_knownK_noEPA": {
+      "dataset": "RE10K-278",
+      "n_scenes": 278,
+      "known_k": true,
+      "epa": false,
+      "loops": {
+        "k=0": {
+          "psnr": 21.1958,
+          "ssim": 0.6837,
+          "lpips": 0.0916,
+          "rre_deg": 0.9697,
+          "auc@5": 0.8078,
+          "auc@10": 0.9032,
+          "auc@20": 0.9516
+        },
+        "k=1": {
+          "psnr": 21.6329,
+          "ssim": 0.7,
+          "lpips": 0.0897,
+          "rre_deg": 0.9676,
+          "auc@5": 0.8082,
+          "auc@10": 0.9034,
+          "auc@20": 0.9517
+        },
+        "k=2": {
+          "psnr": 22.0403,
+          "ssim": 0.7157,
+          "lpips": 0.0893,
+          "rre_deg": 0.9738,
+          "auc@5": 0.807,
+          "auc@10": 0.9028,
+          "auc@20": 0.9514
+        },
+        "k=4": {
+          "psnr": 22.7536,
+          "ssim": 0.7431,
+          "lpips": 0.0909,
+          "rre_deg": 0.9654,
+          "auc@5": 0.8086,
+          "auc@10": 0.9036,
+          "auc@20": 0.9518
+        },
+        "k=6": {
+          "psnr": 23.375,
+          "ssim": 0.7663,
+          "lpips": 0.0935,
+          "rre_deg": 0.9685,
+          "auc@5": 0.808,
+          "auc@10": 0.9033,
+          "auc@20": 0.9516
+        },
+        "k=8": {
+          "psnr": 23.9266,
+          "ssim": 0.7858,
+          "lpips": 0.0955,
+          "rre_deg": 0.9665,
+          "auc@5": 0.8084,
+          "auc@10": 0.9035,
+          "auc@20": 0.9518
+        }
+      },
+      "orig_yonosplat": {
+        "psnr": 21.2823,
+        "ssim": 0.6919,
+        "lpips": 0.098,
+        "rre_deg": 1.0018,
+        "auc@5": 0.8016,
+        "auc@10": 0.9,
+        "auc@20": 0.95
+      },
+      "paired_bootstrap_vs_yonosplat": {
+        "psnr": {
+          "n": 278,
+          "mean": 1.4712,
+          "ci95_lo": 1.3927,
+          "ci95_hi": 1.5516,
+          "win_rate_pct": 99.64
+        },
+        "lpips": {
+          "n": 278,
+          "mean": -0.0071,
+          "ci95_lo": -0.009,
+          "ci95_hi": -0.0055,
+          "win_rate_pct": 14.39
+        }
+      }
+    },
+    "RE10K-278_knownK_EPA": {
+      "dataset": "RE10K-278",
+      "n_scenes": 278,
+      "known_k": true,
+      "epa": true,
+      "loops": {
+        "k=0": {
+          "psnr": 23.45,
+          "ssim": 0.7703,
+          "lpips": 0.0791,
+          "rre_deg": 0.9697,
+          "auc@5": 0.8078,
+          "auc@10": 0.9032,
+          "auc@20": 0.9516
+        },
+        "k=4": {
+          "psnr": 24.5762,
+          "ssim": 0.7947,
+          "lpips": 0.0803,
+          "rre_deg": 0.9654,
+          "auc@5": 0.8086,
+          "auc@10": 0.9036,
+          "auc@20": 0.9518
+        }
+      },
+      "orig_yonosplat": {
+        "psnr": 23.4778,
+        "ssim": 0.776,
+        "lpips": 0.0858,
+        "rre_deg": 1.0018,
+        "auc@5": 0.8016,
+        "auc@10": 0.9,
+        "auc@20": 0.95
+      },
+      "paired_bootstrap_vs_yonosplat": {
+        "psnr": {
+          "n": 278,
+          "mean": 1.0984,
+          "ci95_lo": 1.0149,
+          "ci95_hi": 1.1872,
+          "win_rate_pct": 98.2
+        },
+        "lpips": {
+          "n": 278,
+          "mean": -0.0055,
+          "ci95_lo": -0.0075,
+          "ci95_hi": -0.0037,
+          "win_rate_pct": 24.1
+        }
+      }
+    },
+    "ACID-99-ZeroShot_predK_noEPA": {
+      "dataset": "ACID-99-ZeroShot",
+      "n_scenes": 99,
+      "known_k": false,
+      "epa": false,
+      "loops": {
+        "k=0": {
+          "psnr": 24.3206,
+          "ssim": 0.7358,
+          "lpips": 0.1151,
+          "rre_deg": 1.7745,
+          "auc@5": 0.7306,
+          "auc@10": 0.8467,
+          "auc@20": 0.915
+        },
+        "k=1": {
+          "psnr": 24.5693,
+          "ssim": 0.7402,
+          "lpips": 0.1143,
+          "rre_deg": 1.7754,
+          "auc@5": 0.7303,
+          "auc@10": 0.8466,
+          "auc@20": 0.915
+        },
+        "k=2": {
+          "psnr": 24.7004,
+          "ssim": 0.7427,
+          "lpips": 0.1145,
+          "rre_deg": 1.7763,
+          "auc@5": 0.7302,
+          "auc@10": 0.8465,
+          "auc@20": 0.9149
+        },
+        "k=4": {
+          "psnr": 24.8055,
+          "ssim": 0.7449,
+          "lpips": 0.1164,
+          "rre_deg": 1.7759,
+          "auc@5": 0.7302,
+          "auc@10": 0.8465,
+          "auc@20": 0.9149
+        },
+        "k=6": {
+          "psnr": 24.8265,
+          "ssim": 0.7455,
+          "lpips": 0.119,
+          "rre_deg": 1.7842,
+          "auc@5": 0.7285,
+          "auc@10": 0.8456,
+          "auc@20": 0.9145
+        },
+        "k=8": {
+          "psnr": 24.8119,
+          "ssim": 0.7448,
+          "lpips": 0.1214,
+          "rre_deg": 1.7801,
+          "auc@5": 0.7293,
+          "auc@10": 0.846,
+          "auc@20": 0.9147
+        }
+      },
+      "orig_yonosplat": {
+        "psnr": 23.9343,
+        "ssim": 0.7359,
+        "lpips": 0.1277,
+        "rre_deg": 1.7276,
+        "auc@5": 0.7396,
+        "auc@10": 0.8513,
+        "auc@20": 0.9173
+      },
+      "paired_bootstrap_vs_yonosplat": {
+        "psnr": {
+          "n": 99,
+          "mean": 0.8712,
+          "ci95_lo": 0.5298,
+          "ci95_hi": 1.3023,
+          "win_rate_pct": 79.8
+        },
+        "lpips": {
+          "n": 99,
+          "mean": -0.0112,
+          "ci95_lo": -0.0156,
+          "ci95_hi": -0.0074,
+          "win_rate_pct": 24.24
+        }
+      }
+    },
+    "ACID-99-ZeroShot_predK_EPA": {
+      "dataset": "ACID-99-ZeroShot",
+      "n_scenes": 99,
+      "known_k": false,
+      "epa": true,
+      "loops": {
+        "k=0": {
+          "psnr": 28.5748,
+          "ssim": 0.8723,
+          "lpips": 0.0748,
+          "rre_deg": 1.7745,
+          "auc@5": 0.7306,
+          "auc@10": 0.8467,
+          "auc@20": 0.915
+        },
+        "k=4": {
+          "psnr": 29.3228,
+          "ssim": 0.8789,
+          "lpips": 0.0769,
+          "rre_deg": 1.7759,
+          "auc@5": 0.7302,
+          "auc@10": 0.8465,
+          "auc@20": 0.9149
+        }
+      },
+      "orig_yonosplat": {
+        "psnr": 28.1608,
+        "ssim": 0.8721,
+        "lpips": 0.088,
+        "rre_deg": 1.7276,
+        "auc@5": 0.7396,
+        "auc@10": 0.8513,
+        "auc@20": 0.9173
+      },
+      "paired_bootstrap_vs_yonosplat": {
+        "psnr": {
+          "n": 99,
+          "mean": 1.162,
+          "ci95_lo": 0.7833,
+          "ci95_hi": 1.608,
+          "win_rate_pct": 81.82
+        },
+        "lpips": {
+          "n": 99,
+          "mean": -0.0111,
+          "ci95_lo": -0.0157,
+          "ci95_hi": -0.0071,
+          "win_rate_pct": 26.26
+        }
+      }
+    },
+    "ACID-99-ZeroShot_knownK_noEPA": {
+      "dataset": "ACID-99-ZeroShot",
+      "n_scenes": 99,
+      "known_k": true,
+      "epa": false,
+      "loops": {
+        "k=0": {
+          "psnr": 21.9748,
+          "ssim": 0.6217,
+          "lpips": 0.1261,
+          "rre_deg": 1.644,
+          "auc@5": 0.7644,
+          "auc@10": 0.864,
+          "auc@20": 0.9232
+        },
+        "k=1": {
+          "psnr": 22.4028,
+          "ssim": 0.6394,
+          "lpips": 0.125,
+          "rre_deg": 1.6588,
+          "auc@5": 0.7614,
+          "auc@10": 0.8625,
+          "auc@20": 0.9224
+        },
+        "k=2": {
+          "psnr": 22.7858,
+          "ssim": 0.6552,
+          "lpips": 0.1262,
+          "rre_deg": 1.6595,
+          "auc@5": 0.7614,
+          "auc@10": 0.8625,
+          "auc@20": 0.9224
+        },
+        "k=4": {
+          "psnr": 23.4397,
+          "ssim": 0.683,
+          "lpips": 0.1302,
+          "rre_deg": 1.6554,
+          "auc@5": 0.7622,
+          "auc@10": 0.8629,
+          "auc@20": 0.9226
+        },
+        "k=6": {
+          "psnr": 23.9704,
+          "ssim": 0.7051,
+          "lpips": 0.1337,
+          "rre_deg": 1.6554,
+          "auc@5": 0.7623,
+          "auc@10": 0.8629,
+          "auc@20": 0.9226
+        },
+        "k=8": {
+          "psnr": 24.3998,
+          "ssim": 0.7224,
+          "lpips": 0.1363,
+          "rre_deg": 1.662,
+          "auc@5": 0.7609,
+          "auc@10": 0.8622,
+          "auc@20": 0.9223
+        }
+      },
+      "orig_yonosplat": {
+        "psnr": 21.9507,
+        "ssim": 0.6329,
+        "lpips": 0.136,
+        "rre_deg": 1.7069,
+        "auc@5": 0.7529,
+        "auc@10": 0.8576,
+        "auc@20": 0.92
+      },
+      "paired_bootstrap_vs_yonosplat": {
+        "psnr": {
+          "n": 99,
+          "mean": 1.489,
+          "ci95_lo": 1.2861,
+          "ci95_hi": 1.7094,
+          "win_rate_pct": 97.98
+        },
+        "lpips": {
+          "n": 99,
+          "mean": -0.0058,
+          "ci95_lo": -0.0095,
+          "ci95_hi": -0.0026,
+          "win_rate_pct": 40.4
+        }
+      }
+    },
+    "ACID-99-ZeroShot_knownK_EPA": {
+      "dataset": "ACID-99-ZeroShot",
+      "n_scenes": 99,
+      "known_k": true,
+      "epa": true,
+      "loops": {
+        "k=0": {
+          "psnr": 25.209,
+          "ssim": 0.7515,
+          "lpips": 0.0947,
+          "rre_deg": 1.644,
+          "auc@5": 0.7644,
+          "auc@10": 0.864,
+          "auc@20": 0.9232
+        },
+        "k=4": {
+          "psnr": 25.967,
+          "ssim": 0.7657,
+          "lpips": 0.1027,
+          "rre_deg": 1.6554,
+          "auc@5": 0.7622,
+          "auc@10": 0.8629,
+          "auc@20": 0.9226
+        }
+      },
+      "orig_yonosplat": {
+        "psnr": 25.155,
+        "ssim": 0.759,
+        "lpips": 0.105,
+        "rre_deg": 1.7069,
+        "auc@5": 0.7529,
+        "auc@10": 0.8576,
+        "auc@20": 0.92
+      },
+      "paired_bootstrap_vs_yonosplat": {
+        "psnr": {
+          "n": 99,
+          "mean": 0.812,
+          "ci95_lo": 0.6131,
+          "ci95_hi": 1.0285,
+          "win_rate_pct": 87.88
+        },
+        "lpips": {
+          "n": 99,
+          "mean": -0.0023,
+          "ci95_lo": -0.006,
+          "ci95_hi": 0.0011,
+          "win_rate_pct": 52.53
+        }
+      }
+    }
+  },
+  "multiview_scaling": {
+    "V=4": {
+      "dataset": "RE10K-MV4",
+      "n_scenes": 50,
+      "known_k": false,
+      "epa": false,
+      "loops": {
+        "k=0": {
+          "psnr": 26.3311,
+          "ssim": 0.8695,
+          "lpips": 0.0538,
+          "rre_deg": 0.9796,
+          "auc@5": 0.8055,
+          "auc@10": 0.9028,
+          "auc@20": 0.9514
+        },
+        "k=4": {
+          "psnr": 26.8786,
+          "ssim": 0.8742,
+          "lpips": 0.0497,
+          "rre_deg": 0.9295,
+          "auc@5": 0.8156,
+          "auc@10": 0.9078,
+          "auc@20": 0.9539
+        }
+      },
+      "orig_yonosplat": {
+        "psnr": 25.9633,
+        "ssim": 0.869,
+        "lpips": 0.063,
+        "rre_deg": 0.8513,
+        "auc@5": 0.831,
+        "auc@10": 0.9155,
+        "auc@20": 0.9578
+      },
+      "paired_bootstrap_vs_yonosplat": {
+        "psnr": {
+          "n": 50,
+          "mean": 0.9154,
+          "ci95_lo": 0.4668,
+          "ci95_hi": 1.4613,
+          "win_rate_pct": 68.0
+        },
+        "lpips": {
+          "n": 50,
+          "mean": -0.0133,
+          "ci95_lo": -0.0179,
+          "ci95_hi": -0.0098,
+          "win_rate_pct": 2.0
+        }
+      },
+      "avg_wall_s_per_scene": 0.681,
+      "peak_alloc_gb": 9.764
+    },
+    "V=6": {
+      "dataset": "RE10K-MV6",
+      "n_scenes": 50,
+      "known_k": false,
+      "epa": false,
+      "loops": {
+        "k=0": {
+          "psnr": 26.147,
+          "ssim": 0.8626,
+          "lpips": 0.0567,
+          "rre_deg": 0.8869,
+          "auc@5": 0.8231,
+          "auc@10": 0.9116,
+          "auc@20": 0.9558
+        },
+        "k=4": {
+          "psnr": 26.6239,
+          "ssim": 0.8674,
+          "lpips": 0.054,
+          "rre_deg": 0.8582,
+          "auc@5": 0.8289,
+          "auc@10": 0.9144,
+          "auc@20": 0.9572
+        }
+      },
+      "orig_yonosplat": {
+        "psnr": 25.8011,
+        "ssim": 0.8638,
+        "lpips": 0.0649,
+        "rre_deg": 0.9171,
+        "auc@5": 0.8172,
+        "auc@10": 0.9086,
+        "auc@20": 0.9543
+      },
+      "paired_bootstrap_vs_yonosplat": {
+        "psnr": {
+          "n": 50,
+          "mean": 0.8228,
+          "ci95_lo": 0.3504,
+          "ci95_hi": 1.4078,
+          "win_rate_pct": 70.0
+        },
+        "lpips": {
+          "n": 50,
+          "mean": -0.0109,
+          "ci95_lo": -0.0157,
+          "ci95_hi": -0.0073,
+          "win_rate_pct": 6.0
+        }
+      },
+      "avg_wall_s_per_scene": 1.157,
+      "peak_alloc_gb": 10.48
+    },
+    "V=8": {
+      "dataset": "RE10K-MV8",
+      "n_scenes": 50,
+      "known_k": false,
+      "epa": false,
+      "loops": {
+        "k=0": {
+          "psnr": 26.348,
+          "ssim": 0.869,
+          "lpips": 0.0553,
+          "rre_deg": 0.7929,
+          "auc@5": 0.8417,
+          "auc@10": 0.9209,
+          "auc@20": 0.9604
+        },
+        "k=4": {
+          "psnr": 26.8576,
+          "ssim": 0.8746,
+          "lpips": 0.0529,
+          "rre_deg": 0.7999,
+          "auc@5": 0.8403,
+          "auc@10": 0.9202,
+          "auc@20": 0.9601
+        }
+      },
+      "orig_yonosplat": {
+        "psnr": 25.9845,
+        "ssim": 0.8696,
+        "lpips": 0.0631,
+        "rre_deg": 0.8715,
+        "auc@5": 0.826,
+        "auc@10": 0.913,
+        "auc@20": 0.9565
+      },
+      "paired_bootstrap_vs_yonosplat": {
+        "psnr": {
+          "n": 50,
+          "mean": 0.8731,
+          "ci95_lo": 0.3963,
+          "ci95_hi": 1.4607,
+          "win_rate_pct": 76.0
+        },
+        "lpips": {
+          "n": 50,
+          "mean": -0.0102,
+          "ci95_lo": -0.0147,
+          "ci95_hi": -0.0069,
+          "win_rate_pct": 6.0
+        }
+      },
+      "avg_wall_s_per_scene": 1.7494,
+      "peak_alloc_gb": 11.18
+    },
+    "V=12": {
+      "dataset": "RE10K-MV12",
+      "n_scenes": 50,
+      "known_k": false,
+      "epa": false,
+      "loops": {
+        "k=0": {
+          "psnr": 26.1725,
+          "ssim": 0.8607,
+          "lpips": 0.0558,
+          "rre_deg": 0.6535,
+          "auc@5": 0.8694,
+          "auc@10": 0.9347,
+          "auc@20": 0.9674
+        },
+        "k=4": {
+          "psnr": 26.6968,
+          "ssim": 0.867,
+          "lpips": 0.0535,
+          "rre_deg": 0.6464,
+          "auc@5": 0.8708,
+          "auc@10": 0.9354,
+          "auc@20": 0.9677
+        }
+      },
+      "orig_yonosplat": {
+        "psnr": 25.8372,
+        "ssim": 0.8612,
+        "lpips": 0.0632,
+        "rre_deg": 0.8471,
+        "auc@5": 0.8307,
+        "auc@10": 0.9154,
+        "auc@20": 0.9577
+      },
+      "paired_bootstrap_vs_yonosplat": {
+        "psnr": {
+          "n": 50,
+          "mean": 0.8596,
+          "ci95_lo": 0.36,
+          "ci95_hi": 1.4801,
+          "win_rate_pct": 72.0
+        },
+        "lpips": {
+          "n": 50,
+          "mean": -0.0097,
+          "ci95_lo": -0.0139,
+          "ci95_hi": -0.0064,
+          "win_rate_pct": 8.0
+        }
+      },
+      "avg_wall_s_per_scene": 3.2582,
+      "peak_alloc_gb": 12.828
+    }
+  }
+}
