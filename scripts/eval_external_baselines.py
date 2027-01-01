@@ -171,24 +171,23 @@ def main() -> None:
             if ext.shape[-2:] == (3, 4):
                 bot = torch.tensor([0.0, 0.0, 0.0, 1.0], device=device).view(1, 1, 4).expand(ext.shape[0], 1, 4)
                 ext = torch.cat([ext, bot], dim=-2)
-            c2w = torch.linalg.inv(ext).unsqueeze(0)  # (1, V, 4, 4)
-            intr = torch.as_tensor(pred.intrinsics, device=device, dtype=torch.float32).unsqueeze(0)  # (1, V, 3, 3)
+            c2w = torch.linalg.inv(ext).unsqueeze(0).clone()  # (1, V, 4, 4)
+            intr = torch.as_tensor(pred.intrinsics, device=device, dtype=torch.float32).unsqueeze(0).clone()  # (1, V, 3, 3)
             # Scale intrinsics if DA3 resized internally
             ph, pw = pred.processed_images.shape[1], pred.processed_images.shape[2]
             if (ph, pw) != (h, w):
-                intr = intr.clone()
                 intr[..., 0, :] *= float(w) / float(pw)
                 intr[..., 1, :] *= float(h) / float(ph)
 
-            xyz = gs.means.to(device).float()
-            scales = gs.scales.to(device).float().clamp(min=1e-8, max=50.0)
-            rot = gs.rotations.to(device).float()
+            xyz = gs.means.to(device).float().clone()
+            scales = gs.scales.to(device).float().clamp(min=1e-8, max=50.0).clone()
+            rot = gs.rotations.to(device).float().clone()
             # DA3 natively passes gs.rotations directly to gsplat.rasterization (strictly wxyz)
             rot = F.normalize(rot, dim=-1, eps=1e-6)
-            opa = gs.opacities.to(device).float().clamp(1e-6, 1.0 - 1e-6)
+            opa = gs.opacities.to(device).float().clamp(1e-6, 1.0 - 1e-6).clone()
             if opa.ndim == 2:
                 opa = opa.unsqueeze(-1)
-            sh = gs.harmonics.to(device).float()
+            sh = gs.harmonics.to(device).float().clone()
             if sh.ndim == 4 and sh.shape[2] == 3 and sh.shape[3] != 3:
                 sh = sh.permute(0, 1, 3, 2).contiguous()
             state = GaussianState(
