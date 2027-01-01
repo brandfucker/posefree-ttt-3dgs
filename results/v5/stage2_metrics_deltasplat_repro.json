@@ -1,0 +1,462 @@
+[
+  {
+    "step": 0,
+    "params": 1612640,
+    "val_eval": {
+      "k=0": {
+        "psnr": 27.0534,
+        "ssim": 0.8863,
+        "lpips": 0.0608,
+        "ctx_psnr": 27.6103,
+        "rre_deg": 0.8692,
+        "mean_gaussians": 473635
+      },
+      "k=1": {
+        "psnr": 27.2436,
+        "ssim": 0.8865,
+        "lpips": 0.0591,
+        "ctx_psnr": 27.9681,
+        "rre_deg": 0.8692,
+        "mean_gaussians": 473635
+      },
+      "k=2": {
+        "psnr": 27.3179,
+        "ssim": 0.8864,
+        "lpips": 0.0582,
+        "ctx_psnr": 28.0969,
+        "rre_deg": 0.8692,
+        "mean_gaussians": 473635
+      },
+      "k=3": {
+        "psnr": 27.3192,
+        "ssim": 0.8859,
+        "lpips": 0.0577,
+        "ctx_psnr": 28.1295,
+        "rre_deg": 0.8692,
+        "mean_gaussians": 473635
+      },
+      "k=4": {
+        "psnr": 27.3051,
+        "ssim": 0.8853,
+        "lpips": 0.0575,
+        "ctx_psnr": 28.1296,
+        "rre_deg": 0.8692,
+        "mean_gaussians": 473635
+      }
+    }
+  },
+  {
+    "step": 500,
+    "val_eval": {
+      "k=0": {
+        "psnr": 27.0114,
+        "ssim": 0.8848,
+        "lpips": 0.0553,
+        "ctx_psnr": 27.4403,
+        "rre_deg": 0.7683,
+        "mean_gaussians": 527354
+      },
+      "k=1": {
+        "psnr": 27.2454,
+        "ssim": 0.8862,
+        "lpips": 0.0546,
+        "ctx_psnr": 27.8338,
+        "rre_deg": 0.7683,
+        "mean_gaussians": 527354
+      },
+      "k=2": {
+        "psnr": 27.2917,
+        "ssim": 0.8865,
+        "lpips": 0.0544,
+        "ctx_psnr": 27.9347,
+        "rre_deg": 0.7683,
+        "mean_gaussians": 527354
+      },
+      "k=3": {
+        "psnr": 27.293,
+        "ssim": 0.8865,
+        "lpips": 0.0544,
+        "ctx_psnr": 27.9674,
+        "rre_deg": 0.7683,
+        "mean_gaussians": 527354
+      },
+      "k=4": {
+        "psnr": 27.2727,
+        "ssim": 0.8864,
+        "lpips": 0.0543,
+        "ctx_psnr": 27.9584,
+        "rre_deg": 0.7683,
+        "mean_gaussians": 527354
+      }
+    }
+  },
+  {
+    "step": 1000,
+    "val_eval": {
+      "k=0": {
+        "psnr": 27.1271,
+        "ssim": 0.8862,
+        "lpips": 0.0534,
+        "ctx_psnr": 27.5694,
+        "rre_deg": 0.9392,
+        "mean_gaussians": 537676
+      },
+      "k=1": {
+        "psnr": 27.3391,
+        "ssim": 0.8874,
+        "lpips": 0.0528,
+        "ctx_psnr": 27.9471,
+        "rre_deg": 0.9392,
+        "mean_gaussians": 537676
+      },
+      "k=2": {
+        "psnr": 27.3861,
+        "ssim": 0.8877,
+        "lpips": 0.0526,
+        "ctx_psnr": 28.0352,
+        "rre_deg": 0.9392,
+        "mean_gaussians": 537676
+      },
+      "k=3": {
+        "psnr": 27.3885,
+        "ssim": 0.8877,
+        "lpips": 0.0525,
+        "ctx_psnr": 28.0615,
+        "rre_deg": 0.9392,
+        "mean_gaussians": 537676
+      },
+      "k=4": {
+        "psnr": 27.3673,
+        "ssim": 0.8875,
+        "lpips": 0.0524,
+        "ctx_psnr": 28.0474,
+        "rre_deg": 0.9392,
+        "mean_gaussians": 537676
+      }
+    }
+  },
+  {
+    "step": 1500,
+    "val_eval": {
+      "k=0": {
+        "psnr": 27.0562,
+        "ssim": 0.8841,
+        "lpips": 0.0536,
+        "ctx_psnr": 27.4661,
+        "rre_deg": 0.8392,
+        "mean_gaussians": 542042
+      },
+      "k=1": {
+        "psnr": 27.2967,
+        "ssim": 0.8855,
+        "lpips": 0.0529,
+        "ctx_psnr": 27.8634,
+        "rre_deg": 0.8392,
+        "mean_gaussians": 542042
+      },
+      "k=2": {
+        "psnr": 27.3445,
+        "ssim": 0.8859,
+        "lpips": 0.0527,
+        "ctx_psnr": 27.9457,
+        "rre_deg": 0.8392,
+        "mean_gaussians": 542042
+      },
+      "k=3": {
+        "psnr": 27.3543,
+        "ssim": 0.886,
+        "lpips": 0.0525,
+        "ctx_psnr": 27.9785,
+        "rre_deg": 0.8392,
+        "mean_gaussians": 542042
+      },
+      "k=4": {
+        "psnr": 27.3403,
+        "ssim": 0.8859,
+        "lpips": 0.0525,
+        "ctx_psnr": 27.9741,
+        "rre_deg": 0.8392,
+        "mean_gaussians": 542042
+      }
+    }
+  },
+  {
+    "step": 2000,
+    "val_eval": {
+      "k=0": {
+        "psnr": 27.2614,
+        "ssim": 0.8878,
+        "lpips": 0.0524,
+        "ctx_psnr": 27.6697,
+        "rre_deg": 0.9042,
+        "mean_gaussians": 545778
+      },
+      "k=1": {
+        "psnr": 27.4578,
+        "ssim": 0.8889,
+        "lpips": 0.0518,
+        "ctx_psnr": 28.0286,
+        "rre_deg": 0.9042,
+        "mean_gaussians": 545778
+      },
+      "k=2": {
+        "psnr": 27.494,
+        "ssim": 0.8892,
+        "lpips": 0.0515,
+        "ctx_psnr": 28.1002,
+        "rre_deg": 0.9042,
+        "mean_gaussians": 545778
+      },
+      "k=3": {
+        "psnr": 27.4932,
+        "ssim": 0.8892,
+        "lpips": 0.0514,
+        "ctx_psnr": 28.1224,
+        "rre_deg": 0.9042,
+        "mean_gaussians": 545778
+      },
+      "k=4": {
+        "psnr": 27.4773,
+        "ssim": 0.8891,
+        "lpips": 0.0513,
+        "ctx_psnr": 28.1178,
+        "rre_deg": 0.9042,
+        "mean_gaussians": 545778
+      }
+    }
+  },
+  {
+    "step": 2500,
+    "val_eval": {
+      "k=0": {
+        "psnr": 27.1416,
+        "ssim": 0.8851,
+        "lpips": 0.0528,
+        "ctx_psnr": 27.6109,
+        "rre_deg": 0.9159,
+        "mean_gaussians": 545799
+      },
+      "k=1": {
+        "psnr": 27.3575,
+        "ssim": 0.8864,
+        "lpips": 0.0521,
+        "ctx_psnr": 27.9727,
+        "rre_deg": 0.9159,
+        "mean_gaussians": 545799
+      },
+      "k=2": {
+        "psnr": 27.4069,
+        "ssim": 0.8868,
+        "lpips": 0.0519,
+        "ctx_psnr": 28.057,
+        "rre_deg": 0.9159,
+        "mean_gaussians": 545799
+      },
+      "k=3": {
+        "psnr": 27.4166,
+        "ssim": 0.887,
+        "lpips": 0.0518,
+        "ctx_psnr": 28.0883,
+        "rre_deg": 0.9159,
+        "mean_gaussians": 545799
+      },
+      "k=4": {
+        "psnr": 27.4096,
+        "ssim": 0.8869,
+        "lpips": 0.0517,
+        "ctx_psnr": 28.0916,
+        "rre_deg": 0.9159,
+        "mean_gaussians": 545799
+      }
+    }
+  },
+  {
+    "step": 3000,
+    "val_eval": {
+      "k=0": {
+        "psnr": 27.2904,
+        "ssim": 0.8887,
+        "lpips": 0.0518,
+        "ctx_psnr": 27.7035,
+        "rre_deg": 0.8814,
+        "mean_gaussians": 550396
+      },
+      "k=1": {
+        "psnr": 27.4791,
+        "ssim": 0.8899,
+        "lpips": 0.0512,
+        "ctx_psnr": 28.0648,
+        "rre_deg": 0.8814,
+        "mean_gaussians": 550396
+      },
+      "k=2": {
+        "psnr": 27.5209,
+        "ssim": 0.8902,
+        "lpips": 0.051,
+        "ctx_psnr": 28.1384,
+        "rre_deg": 0.8814,
+        "mean_gaussians": 550396
+      },
+      "k=3": {
+        "psnr": 27.5192,
+        "ssim": 0.8902,
+        "lpips": 0.0508,
+        "ctx_psnr": 28.1588,
+        "rre_deg": 0.8814,
+        "mean_gaussians": 550396
+      },
+      "k=4": {
+        "psnr": 27.5022,
+        "ssim": 0.8901,
+        "lpips": 0.0507,
+        "ctx_psnr": 28.1484,
+        "rre_deg": 0.8814,
+        "mean_gaussians": 550396
+      }
+    }
+  },
+  {
+    "step": 3500,
+    "val_eval": {
+      "k=0": {
+        "psnr": 27.3435,
+        "ssim": 0.889,
+        "lpips": 0.0516,
+        "ctx_psnr": 27.7582,
+        "rre_deg": 0.9501,
+        "mean_gaussians": 550253
+      },
+      "k=1": {
+        "psnr": 27.5389,
+        "ssim": 0.8901,
+        "lpips": 0.0511,
+        "ctx_psnr": 28.1254,
+        "rre_deg": 0.9501,
+        "mean_gaussians": 550253
+      },
+      "k=2": {
+        "psnr": 27.5781,
+        "ssim": 0.8904,
+        "lpips": 0.0508,
+        "ctx_psnr": 28.1917,
+        "rre_deg": 0.9501,
+        "mean_gaussians": 550253
+      },
+      "k=3": {
+        "psnr": 27.5798,
+        "ssim": 0.8904,
+        "lpips": 0.0506,
+        "ctx_psnr": 28.214,
+        "rre_deg": 0.9501,
+        "mean_gaussians": 550253
+      },
+      "k=4": {
+        "psnr": 27.5667,
+        "ssim": 0.8903,
+        "lpips": 0.0505,
+        "ctx_psnr": 28.2101,
+        "rre_deg": 0.9501,
+        "mean_gaussians": 550253
+      }
+    }
+  },
+  {
+    "step": 4000,
+    "val_eval": {
+      "k=0": {
+        "psnr": 27.3787,
+        "ssim": 0.8897,
+        "lpips": 0.0515,
+        "ctx_psnr": 27.7942,
+        "rre_deg": 0.9097,
+        "mean_gaussians": 552728
+      },
+      "k=1": {
+        "psnr": 27.5599,
+        "ssim": 0.8907,
+        "lpips": 0.0509,
+        "ctx_psnr": 28.144,
+        "rre_deg": 0.9097,
+        "mean_gaussians": 552728
+      },
+      "k=2": {
+        "psnr": 27.5955,
+        "ssim": 0.891,
+        "lpips": 0.0506,
+        "ctx_psnr": 28.2092,
+        "rre_deg": 0.9097,
+        "mean_gaussians": 552728
+      },
+      "k=3": {
+        "psnr": 27.5942,
+        "ssim": 0.891,
+        "lpips": 0.0505,
+        "ctx_psnr": 28.2288,
+        "rre_deg": 0.9097,
+        "mean_gaussians": 552728
+      },
+      "k=4": {
+        "psnr": 27.5789,
+        "ssim": 0.8909,
+        "lpips": 0.0503,
+        "ctx_psnr": 28.2224,
+        "rre_deg": 0.9097,
+        "mean_gaussians": 552728
+      }
+    }
+  },
+  {
+    "step": 4500,
+    "val_eval": {
+      "k=0": {
+        "psnr": 27.3576,
+        "ssim": 0.8894,
+        "lpips": 0.0515,
+        "ctx_psnr": 27.7574,
+        "rre_deg": 0.8811,
+        "mean_gaussians": 553054
+      },
+      "k=1": {
+        "psnr": 27.54,
+        "ssim": 0.8904,
+        "lpips": 0.0509,
+        "ctx_psnr": 28.103,
+        "rre_deg": 0.8811,
+        "mean_gaussians": 553054
+      },
+      "k=2": {
+        "psnr": 27.5752,
+        "ssim": 0.8907,
+        "lpips": 0.0507,
+        "ctx_psnr": 28.1725,
+        "rre_deg": 0.8811,
+        "mean_gaussians": 553054
+      },
+      "k=3": {
+        "psnr": 27.5725,
+        "ssim": 0.8907,
+        "lpips": 0.0505,
+        "ctx_psnr": 28.1913,
+        "rre_deg": 0.8811,
+        "mean_gaussians": 553054
+      },
+      "k=4": {
+        "psnr": 27.5587,
+        "ssim": 0.8906,
+        "lpips": 0.0504,
+        "ctx_psnr": 28.1865,
+        "rre_deg": 0.8811,
+        "mean_gaussians": 553054
+      }
+    },
+    "latency": {
+      "backbone_p50_s": 0.1521,
+      "feedback_p50_s": 0.1825,
+      "render_p50_s": 0.0039,
+      "total_p50_s": 0.3386,
+      "total_p95_s": 0.3754,
+      "peak_alloc_gb": 8.912,
+      "peak_reserved_gb": 23.963
+    }
+  }
+]
