@@ -150,7 +150,12 @@ def main() -> None:
         sys.modules["depth_anything_3.utils.pose_align"] = pa_mod
         sys.path.insert(0, str(Path("third_party/Depth-Anything-3/src").resolve()))
         from depth_anything_3.api import DepthAnything3
-        da3 = DepthAnything3.from_pretrained("depth-anything/DA3-GIANT").to(device).eval()
+        from huggingface_hub import hf_hub_download
+        from safetensors.torch import load_file
+        da3 = DepthAnything3(model_name="da3-giant")
+        wt_path = hf_hub_download(repo_id="depth-anything/DA3-GIANT", filename="model.safetensors")
+        da3.load_state_dict(load_file(wt_path), strict=True)
+        da3 = da3.to(device).eval()
 
         def infer_fn(ctx_imgs, h, w):
             # Convert (1, V, 3, H, W) [0,1] -> list of numpy uint8 RGB images for official DA3 API
