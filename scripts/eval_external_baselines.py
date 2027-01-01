@@ -183,9 +183,7 @@ def main() -> None:
             xyz = gs.means.to(device).float()
             scales = gs.scales.to(device).float().clamp(min=1e-8, max=50.0)
             rot = gs.rotations.to(device).float()
-            # Check DA3 quaternion convention (xyzw vs wxyz) by checking mean abs(col0) vs abs(col3)
-            if rot[..., 3].abs().mean() > rot[..., 0].abs().mean():
-                rot = torch.cat([rot[..., 3:4], rot[..., 0:3]], dim=-1)
+            # DA3 natively passes gs.rotations directly to gsplat.rasterization (strictly wxyz)
             rot = F.normalize(rot, dim=-1, eps=1e-6)
             opa = gs.opacities.to(device).float().clamp(1e-6, 1.0 - 1e-6)
             if opa.ndim == 2:
