@@ -141,10 +141,13 @@ def main() -> None:
                 ad = types.ModuleType("addict")
                 ad.Dict = _AttrDict
                 sys.modules["addict"] = ad
-        # Stub unused export package (avoids moviepy/pycolmap/plyfile/trimesh/evo deps during inference)
+        # Stub unused export & pose_align packages (avoids moviepy/pycolmap/plyfile/trimesh/evo deps)
         exp_mod = types.ModuleType("depth_anything_3.utils.export")
         exp_mod.export = lambda *a, **kw: None
         sys.modules["depth_anything_3.utils.export"] = exp_mod
+        pa_mod = types.ModuleType("depth_anything_3.utils.pose_align")
+        pa_mod.align_poses_umeyama = lambda *a, **kw: None
+        sys.modules["depth_anything_3.utils.pose_align"] = pa_mod
         sys.path.insert(0, str(Path("third_party/Depth-Anything-3/src").resolve()))
         from depth_anything_3.api import DepthAnything3
         da3 = DepthAnything3.from_pretrained("depth-anything/DA3-GIANT").to(device).eval()
