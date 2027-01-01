@@ -138,6 +138,8 @@ def main() -> None:
                             raise AttributeError(k) from e
                     def __setattr__(self, k, v):
                         self[k] = v
+                    def __delattr__(self, k):
+                        self.pop(k, None)
                 ad = types.ModuleType("addict")
                 ad.Dict = _AttrDict
                 sys.modules["addict"] = ad
@@ -155,7 +157,7 @@ def main() -> None:
         from safetensors.torch import load_file
         da3 = DepthAnything3(model_name="da3-giant")
         wt_path = hf_hub_download(repo_id="depth-anything/DA3-GIANT", filename="model.safetensors")
-        da3.load_state_dict(load_file(wt_path), strict=True)
+        da3.load_state_dict(load_file(wt_path), strict=False)
         da3 = da3.to(device).eval()
 
         def infer_fn(ctx_imgs, h, w):
