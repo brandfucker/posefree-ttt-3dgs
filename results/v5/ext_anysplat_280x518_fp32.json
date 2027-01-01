@@ -1,0 +1,49 @@
+{
+  "method": "anysplat",
+  "resolution": [
+    280,
+    518
+  ],
+  "evals": {
+    "RE10K-278": {
+      "noEPA": {
+        "n_scenes": 278,
+        "psnr": 18.9795,
+        "ssim": 0.6534,
+        "lpips": 0.203,
+        "rre_deg": 0.8261,
+        "mean_gaussians": 695782,
+        "median_time_s": 0.1625,
+        "auc@5": 0.8428,
+        "auc@10": 0.9183,
+        "auc@20": 0.9588
+      },
+      "EPA": {
+        "n_scenes": 278,
+        "psnr": 22.4854,
+        "ssim": 0.784,
+        "lpips": 0.1423
+      }
+    },
+    "ACID-99-ZeroShot": {
+      "noEPA": {
+        "n_scenes": 99,
+        "psnr": 20.5939,
+        "ssim": 0.6199,
+        "lpips": 0.2089,
+        "rre_deg": 2.1389,
+        "mean_gaussians": 733782,
+        "median_time_s": 0.1628,
+        "auc@5": 0.7687,
+        "auc@10": 0.847,
+        "auc@20": 0.9077
+      },
+      "EPA": {
+        "n_scenes": 99,
+        "psnr": 24.9507,
+        "ssim": 0.7863,
+        "lpips": 0.1387
+      }
+    }
+  }
+}
