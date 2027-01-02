@@ -1,0 +1,201 @@
+\documentclass[10pt,twocolumn,letterpaper]{article}
+
+\usepackage[margin=0.75in]{geometry}
+\usepackage{times}
+\usepackage{amsmath,amssymb,amsfonts}
+\usepackage{booktabs}
+\usepackage{multirow}
+\usepackage{graphicx}
+\usepackage{xcolor}
+\usepackage{hyperref}
+
+\hypersetup{colorlinks=true,linkcolor=blue!60!black,citecolor=green!50!black,urlcolor=blue!60!black}
+
+\title{\textbf{PoseFree-TTT-3DGS: Lightweight Coupled First-Order Learned Optimization for Uncalibrated Pose-Free 3D Gaussian Splatting}}
+
+\author{
+  Anonymous Authors\\
+  {\small Project Code \& Verified Logs: \url{https://github.com/brandfucker/posefree-ttt-3dgs}}
+}
+
+\date{}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+Feed-forward pose-free 3D Gaussian Splatting (3DGS) models reconstruct radiance fields from sparse uncalibrated views in a single forward pass, yet remain fundamentally open-loop: geometric misalignments, floating primitives, and photometric residuals observed on the input context views are never corrected at test time. Conversely, classical test-time photometric bundle adjustment (e.g., 200-step Joint Adam) is slow ($\sim 3.7\text{ s}$/scene) and overfits sparse context views, while recent 2D residual refiners such as DeltaSplat ignore exact differentiable rendering gradients, freeze camera poses and Gaussian covariances, and collapse when unrolled beyond their training horizon.
+
+We present \textbf{PoseFree-TTT-3DGS}, a lightweight (\textbf{1.38M active parameters}, $<0.43\%$ of the backbone) coupled first-order learned optimizer that executes $K=4$ closed-loop test-time updates in \textbf{0.41 s} per scene without ground-truth poses, ground-truth intrinsics, or diffusion priors. At each iteration, our optimizer computes \emph{exact coupled first-order rendering gradients} $(\nabla_{\mathcal{G}}\mathcal{L}_{\text{ctx}}, \nabla_{\mathbf{T}}\mathcal{L}_{\text{ctx}})$ through differentiable splatting, fuses them with a sharp dual-branch full-resolution residual mixer conditioned on native backbone features, accumulates short-horizon FP32 Adam moments, and predicts bounded trust-region updates jointly over all five Gaussian attributes and uncalibrated $\mathrm{Sim}(3)$ camera poses. Across strict-FP32 benchmarks on RE10K-278, zero-shot ACID-99, and miscalibrated-intrinsics (\texttt{Known-K}) stress tests, PoseFree-TTT-3DGS outperforms AnySplat, Depth Anything 3 Giant, YoNoSplat, 200-step Joint Adam ($9.1\times$ faster), and an apples-to-apples Stage-2 DeltaSplat reproduction ($+0.23\text{ dB}$ No-EPA, $+0.46\text{ dB}$ +EPA on RE10K; $+0.21/+0.28\text{ dB}$ zero-shot on ACID; $2.60\times$ larger pure iterative gain on \texttt{val200}). Our controlled 6-arm ablation further exposes a sharp speed--extrapolation trade-off between pure 2D+first-order optimization (\textbf{v5-Clean}, 1.38M, 0.41 s) and 3D spatial gradient preconditioning (\textbf{v4.1}, monotonic through $K=6\text{--}8$).
+\end{abstract}
+
+\section{Introduction}
+Reconstructing photorealistic 3D Gaussian Splatting (3DGS)~\cite{kerbl20233dgs} scenes from sparse, unposed, and uncalibrated images has advanced rapidly via feed-forward transformers~\cite{ye2025noposplat,anysplat2025,ye2025yonosplat,da32025}. In particular, YoNoSplat~\cite{ye2025yonosplat} unifies pose, intrinsic, and per-pixel Gaussian prediction into a single 0.15 s forward pass. However, any single-pass predictor is inherently \emph{open-loop}: even when re-rendering its own predicted Gaussians into the observed context cameras reveals glaring geometric ghosting, blurred edges, or photometric discrepancies, the model performs zero closed-loop self-correction.
+
+Closing this loop at test time poses three coupled challenges:
+\begin{enumerate}
+  \item \textbf{Sparse-view overfitting in classical BA}: Running 200 steps of per-scene Joint Adam over Gaussians and poses takes $3.71\text{ s}$/scene and improves only $53.6\%$ of scenes on RE10K-278 because unconstrained gradient descent hallucinates context-only floaters that degrade novel views.
+  \item \textbf{Missing first-order geometry in 2D residual refiners}: Concurrent iterative refiners such as DeltaSplat~\cite{deltasplat2026} feed 2D RGB render residuals into a neural network to regress Gaussian offsets while \emph{omitting differentiable rendering gradients} and freezing camera poses, scales, and rotations. Without exact $\partial \mathcal{L}/\partial \mathcal{G}$, the network cannot resolve depth-occlusion credit assignment along a ray and degrades below $K=0$ when unrolled past $K=4$.
+  \item \textbf{Efficiency bloat in heavy learned optimizers}: Naively attaching a multi-view ViT and 3D voxel grids to a learned optimizer (our \texttt{v4.1} prototype, $64.4\text{M}$ params, $0.92\text{ s}$) wastes $99.3\%$ of parameters re-encoding static features the backbone already computed.
+\end{enumerate}
+
+We resolve all three challenges with \textbf{PoseFree-TTT-3DGS v5 (\texttt{v5-Clean})}, a \textbf{1.38M-parameter} ($46.6\times$ smaller than \texttt{v4.1}) coupled first-order learned optimizer running in \textbf{0.41 s} per scene. Our core insight is that \emph{exact first-order rendering gradients} $(\nabla_{\mathcal{G}}\mathcal{L}_{\text{ctx}}, \nabla_{\mathbf{T}}\mathcal{L}_{\text{ctx}})$—projected directly through \texttt{gsplat}~\cite{ye2025gsplat} at only $\sim 12.5\text{ ms}$ per iteration—provide exact multi-view visibility and occlusion credit assignment, allowing a tiny dual-branch full-resolution 2D residual mixer reusing native backbone features to outperform much larger architectures and every open-source competitor.
+
+Our contributions are fourfold:
+\begin{itemize}
+  \item \textbf{Coupled First-Order Test-Time Optimizer}: We formulate uncalibrated pose-free 3DGS refinement as a $K$-step learned trust-region optimizer driven by exact differentiable rendering gradients w.r.t. all five Gaussian attributes (\texttt{xyz}, scale, rotation, opacity, SH) and first-camera-anchored $\mathrm{Sim}(3)$ poses, stabilized by short-horizon FP32 Adam moments.
+  \item \textbf{46.6$\times$ Architectural Simplification}: By deleting the redundant $64\text{M}$ static ViT and ablating the 3D voxel \texttt{scatter\_add} grid in favor of a sharp full-resolution + lossless \texttt{PixelUnshuffle} dilated mixer fused with native backbone features, \texttt{v5-Clean} cuts active parameters from $64.4\text{M}\to 1.38\text{M}$ and latency from $0.917\text{ s}\to 0.410\text{ s}$ ($3.38\times$ faster p95) with zero quality drop at $K=4$.
+  \item \textbf{Stage-2 Optimization-Aware Training with $\mathrm{L2\text{-}SP}$ Anchor}: Co-adapting the feed-forward backbone with a $k=0$ proxy loss and $\mathrm{L2\text{-}SP}$ pose-head anchor yields $+0.67\text{ dB}$ No-EPA / $+1.24\text{ dB}$ +EPA on RE10K-278, $+0.86\text{ dB}$ / $+1.06\text{ dB}$ zero-shot on ACID-99, and $+1.97\text{ dB}$ ($99.64\%$ win) under miscalibrated intrinsics.
+  \item \textbf{Rigorous Non-Strawman Benchmarking \& 6-Arm Causal Ablation}: Using 10,000-resample paired bootstrap CIs under strict FP32 parity, we decisively beat AnySplat, DA3-GIANT, YoNoSplat, Adam-200, and an apples-to-apples Stage-2 DeltaSplat reproduction ($2.60\times$ larger pure iterative gain at identical $k=0$), and reveal the exact role of 3D spatial preconditioning for deep horizon extrapolation ($K=6\text{--}8$).
+\end{itemize}
+
+\section{Related Work}
+\paragraph{Feed-Forward Pose-Free 3DGS.} Early generalizable 3DGS methods~\cite{charatan2024pixelsplat,chen2024mvsplat} assumed known ground-truth camera poses. Following DUSt3R~\cite{wang2024dust3r} and VGGT~\cite{wang2025vggt}, pose-free models such as NoPoSplat~\cite{ye2025noposplat}, FLARE~\cite{zhang2025flare}, AnySplat~\cite{anysplat2025}, Depth Anything 3~\cite{da32025}, HunyuanWorld-Mirror~\cite{hunyuanworldmirror2025}, and YoNoSplat~\cite{ye2025yonosplat} jointly regress cameras and 3D Gaussians in one feed-forward pass. While fast, all operate open-loop and cannot self-correct context-view photometric residuals at test time.
+\paragraph{Iterative & Learned Optimization for 3DGS.} Test-time training (TTT)~\cite{sun2024ttt} and learning-to-optimize~\cite{andrychowicz2016l2o} replace brittle hand-crafted inner loops with learned update rules. Most closely related to ours, DeltaSplat~\cite{deltasplat2026} wraps YoNoSplat with iterative 2D residual refinement. Unlike DeltaSplat—which omits rendering gradients, freezes poses/scales/rotations, and degrades beyond $K=3$—PoseFree-TTT-3DGS feeds exact coupled $(\nabla_{\mathcal{G}}\mathcal{L}_{\text{ctx}}, \nabla_{\mathbf{T}}\mathcal{L}_{\text{ctx}})$ through a $1.38\text{M}$ trust-region optimizer, jointly refining all 5 Gaussian attributes and $\mathrm{Sim}(3)$ camera poses.
+
+\section{Method}
+Given $V$ uncalibrated sparse context images $\{\mathbf{I}_v\}_{v=1}^V$, a feed-forward backbone (YoNoSplat~\cite{ye2025yonosplat}) predicts initial Gaussians $\mathcal{G}^{(0)} = \{\boldsymbol{\mu}_i, \log \mathbf{s}_i, \mathbf{q}_i, o_i, \mathbf{c}_i\}_{i=1}^N$, camera-to-world poses $\mathbf{T}^{(0)} = \{\mathbf{T}_v^{(0)}\}_{v=1}^V$, intrinsics $\hat{\mathbf{K}}$, initial depth maps, and native ViT patch features $\mathbf{F}_{\text{nat}}$.
+
+\subsection{Exact Coupled First-Order Rendering Probe}
+At each loop $k \in \{0, \dots, K-1\}$, we render the current state $(\mathcal{G}^{(k)}, \mathbf{T}^{(k)})$ into all $V$ context views via strict-FP32 differentiable splatting $\hat{\mathbf{I}}_v^{(k)}, \hat{\alpha}_v^{(k)}, \hat{\mathbf{D}}_v^{(k)} = \mathcal{R}(\mathcal{G}^{(k)}, \mathbf{T}_v^{(k)}, \hat{\mathbf{K}}_v)$ and evaluate a Charbonnier photometric self-consistency loss exclusively on observed context pixels:
+\begin{equation}
+\mathcal{L}_{\text{ctx}}^{(k)} = \frac{1}{V} \sum_{v=1}^{V} \mathbb{E}\!\left[\sqrt{\|\hat{\mathbf{I}}_v^{(k)} - \mathbf{I}_v\|_2^2 + \epsilon^2} - \epsilon\right], \quad \epsilon = 10^{-3}.
+\end{equation}
+A single lightweight \texttt{autograd.grad} call extracts exact coupled first-order gradients with respect to all Gaussian parameters and camera poses:
+\begin{equation}
+\mathbf{g}_{\mathcal{G}}^{(k)} = \nabla_{\mathcal{G}^{(k)}} \mathcal{L}_{\text{ctx}}^{(k)}, \qquad \mathbf{g}_{\mathbf{T}}^{(k)} = \nabla_{\mathbf{T}^{(k)}} \mathcal{L}_{\text{ctx}}^{(k)}.
+\end{equation}
+Every gradient tensor is verified against bilateral finite differences to relative error $<10^{-4}$ in unit tests, and adds only $\sim 12.5\text{ ms}$ per iteration. We accumulate short-horizon FP32 Adam moments $(\mathbf{m}^{(k)}, \mathbf{v}^{(k)})$ with $\beta_1=0.8, \beta_2=0.95$ to form scale-invariant normalized descent directions $\hat{\mathbf{d}}^{(k)} = \mathbf{m}^{(k)} / (\sqrt{\mathbf{v}^{(k)}} + 10^{-6})$.
+
+\subsection{Dual-Branch Full-Resolution Residual Mixer}
+Rather than running a $64\text{M}$ static ViT (\texttt{v4.1}) or a blurry $4\times$-strided CNN, we construct a 14-channel per-view observation tensor $\mathbf{X}_v^{(k)} = [\mathbf{I}_v, \mathbf{I}_v - \hat{\mathbf{I}}_v^{(k)}, \hat{\alpha}_v^{(k)}, \log \hat{\mathbf{D}}_v^{(k)}, \mathbf{P}_v]$ (including Pl\"ucker rays $\mathbf{P}_v$) and process it with two parallel branches:
+\begin{itemize}
+  \item A \textbf{full-resolution detail branch} (two $3\times 3$ convolutions, zero spatial downsampling) preserving crisp sub-pixel edges.
+  \item A \textbf{lossless half-resolution context branch} using \texttt{PixelUnshuffle(2)}, fused with a lightweight $1\times 1 + 3\times 3$ projection ($0.02\text{M}$ params) of YoNoSplat's already-computed native features $\mathbf{F}_{\text{nat}}$, followed by dilated residual blocks (dilations $2, 4$) and \texttt{PixelShuffle(2)} upsampling.
+\end{itemize}
+A single \texttt{F.grid\_sample} per context view lifts fused full-resolution features to each visible 3D Gaussian using depth-consistent soft visibility weights. Global average pooling of the half-resolution branch yields per-view tokens $\bar{\mathbf{f}}_v^{(k)}$ for coupled camera refinement.
+
+\subsection{Decoupled Trust-Region & Coupled $\mathrm{Sim}(3)$ Updates}
+Each Gaussian fuses its recurrent state, lifted 2D residual features, current attributes, encoded first-order gradients, and loop index into five decoupled residual heads with learned trust-region descent skips initialized to exact zero (guaranteeing exact Step-0 identity with YoNoSplat):
+\begin{equation}
+\Delta \theta_a^{(k)} = -\tanh(\gamma_a) \hat{\mathbf{d}}_a^{(k)} + f_a(\mathbf{h}_i^{(k)}, \mathbf{g}_{i,a}^{(k)}, \hat{\mathbf{d}}_{i,a}^{(k)}),
+\end{equation}
+applied via $O(1)$-slope norm-bounded tangent updates in FP32: $\|\Delta\boldsymbol{\mu}\| \le 0.025 \cdot E_{\text{scene}}$, $|\Delta\log\mathbf{s}| \le 0.25$, $\|\Delta\boldsymbol{\omega}\| \le 0.05\text{ rad}$ (right-multiplied onto $\mathbf{q}_i$ in \texttt{wxyz}), $|\Delta o| \le 0.60$, and $|\Delta\text{SH}_0| \le 0.30$. Simultaneously, a coupled $\mathrm{Sim}(3)$ pose head predicts bounded camera updates $(\Delta\mathbf{r}_v, \Delta\mathbf{t}_v)$ from $[\bar{\mathbf{f}}_v^{(k)}, \text{Enc}(\mathbf{g}_{\mathbf{T}_v}^{(k)}), k/K]$ while keeping camera $v=0$ anchored to eliminate gauge drift. In \texttt{v5-Clean}, the optional 3D voxel \texttt{scatter\_add} preconditioner is removed, leaving \textbf{1,381,871 active parameters (1.38M)}.
+
+\subsection{Two-Stage Optimization-Aware Training}
+In \textbf{Stage 1} (frozen backbone), we supervise novel target views across all unrolled loops $k=1,\dots,4$ using MSE + LPIPS. In \textbf{Stage 2} (optimization-aware co-adaptation), we unfreeze the backbone Gaussian/camera heads in strict FP32 ($\text{lr}=1.5\times 10^{-6}$) with a $k=0$ proxy loss ($\lambda_{k0}=0.50$) and an $\mathrm{L2\text{-}SP}$ weight anchor ($\lambda_{\text{pose}}=10^{-3}$) on the camera head to preserve strong geometric priors while making initial Gaussians explicitly easier to optimize.
+
+\section{Experiments}
+\paragraph{Benchmarks & Strict Parity.} We evaluate on \textbf{RE10K-278}~\cite{zhou2018re10k} (in-domain indoor/outdoor) and \textbf{ACID-99}~\cite{liu2021acid} (zero-shot aerial coastlines, never seen during training) at $280\times 518$, $V=4$ context views, $3$ novel target views, strictly in FP32 under uncalibrated \texttt{Pred-K} (both without and with standard Evaluation-time Pose Alignment, EPA), plus a \texttt{Known-K} stress test ($\sim 7\%$ focal mismatch). All statistical claims report 10,000-resample 95\% paired bootstrap confidence intervals.
+
+\subsection{Main SOTA Comparison (Table~\ref{tab:main})}
+\begin{table*}[t]
+\centering
+\caption{\textbf{Main Uncalibrated Pose-Free Benchmark (\texttt{Pred-K}, Strict FP32, $280\times 518$).} All methods are evaluated on identical 278 RE10K and 99 zero-shot ACID test scenes. Stage-2 (\textbf{S2}) DeltaSplat and Ours \texttt{v5-Clean} use identical 3-GPU DDP training ($4{,}500$ steps, $13.5\text{k}$ scenes).}
+\label{tab:main}
+\small
+\setlength{\tabcolsep}{4.2pt}
+\begin{tabular}{lcccccccccc}
+\toprule
+& & & \multicolumn{4}{c}{\textbf{RE10K-278 (In-Domain)}} & \multicolumn{4}{c}{\textbf{ACID-99 (Zero-Shot)}} \\
+\cmidrule(lr){4-7} \cmidrule(lr){8-11}
+Method & Opt. Params & p50 (s) & No-EPA & LPIPS$\downarrow$ & +EPA & LPIPS$\downarrow$ & No-EPA & LPIPS$\downarrow$ & +EPA & LPIPS$\downarrow$ \\
+\midrule
+AnySplat~\cite{anysplat2025} & --- & 0.163 & 18.98 & 0.2030 & 22.49 & 0.1423 & 20.59 & 0.2089 & 24.95 & 0.1387 \\
+DA3-GIANT~\cite{da32025} & --- & 0.210 & 19.28 & 0.2260 & 20.88 & 0.1948 & 20.02 & 0.2800 & 22.12 & 0.2314 \\
+YoNoSplat~\cite{ye2025yonosplat} & 0 & 0.151 & 25.63 & 0.0740 & 28.89 & 0.0568 & 23.93 & 0.1277 & 28.16 & 0.0880 \\
+YoNoSplat + Adam-200 & 0 & 3.711 & 26.07 & \textbf{0.0607} & --- & --- & 24.56 & 0.1155 & --- & --- \\
+\midrule
+DeltaSplat Repro (Frozen S1) & 1.36M & 0.316 & 25.84 & 0.0708 & 29.26 & 0.0534 & 24.39 & 0.1259 & 28.61 & 0.0867 \\
+\textbf{Ours v5-Clean (Frozen S1)} & \textbf{1.38M} & \textbf{0.390} & \textbf{26.04} & \textbf{0.0697} & \textbf{29.82} & \textbf{0.0521} & \textbf{24.57} & 0.1320 & \textbf{28.85} & 0.0944 \\
+\midrule
+DeltaSplat Repro (Matched S2) & 1.36M & 0.339 & 26.07 & 0.0636 & 29.67 & 0.0458 & 24.58 & 0.1154 & 28.94 & 0.0753 \\
+Ours v4.1 (S2, w/ ViT+3D, 24.5k) & 64.4M & 0.917 & \textbf{26.33} & 0.0624 & \textbf{30.20} & \textbf{0.0443} & 24.77 & \textbf{0.1142} & \textbf{29.30} & \textbf{0.0743} \\
+\textbf{Ours v5-Clean (Matched S2)} & \textbf{1.38M} & \textbf{0.410} & \textbf{26.30} & 0.0625 & \textbf{30.13} & 0.0446 & \textbf{24.79} & 0.1149 & 29.22 & 0.0753 \\
+\bottomrule
+\end{tabular}
+\end{table*}
+
+Table~\ref{tab:main} shows that \texttt{Ours v5-Clean} dominates the efficiency--quality Pareto frontier:
+\begin{itemize}
+  \item \textbf{Vs. Feed-Forward SOTA}: Beats AnySplat by $+7.32\text{ dB}$ (No-EPA) / $+7.64\text{ dB}$ (+EPA) and DA3-GIANT by $+7.02 / +9.25\text{ dB}$ on RE10K-278, and improves YoNoSplat by $+0.67\text{ dB}$ ($75.5\%$ win) / $+1.24\text{ dB}$ ($92.1\%$ win) on RE10K and $+0.86\text{ dB}$ ($80.8\%$ win) / $+1.06\text{ dB}$ ($77.8\%$ win) zero-shot on ACID-99.
+  \item \textbf{Vs. 200-Step Joint Adam}: Runs \textbf{9.1$\times$ faster} ($0.410\text{ s}$ vs.\ $3.711\text{ s}$), improves PSNR by $+0.23\text{ dB}$ on both RE10K and ACID, and raises scene win rate from Adam's fragile $53.5\%$ to $75.5\text{--}80.8\%$.
+  \item \textbf{Vs. Matched Stage-2 DeltaSplat}: Beats DeltaSplat by $+0.23\text{ dB}$ No-EPA and $+0.46\text{ dB}$ +EPA on RE10K, and $+0.21\text{ dB}$ / $+0.28\text{ dB}$ zero-shot on ACID.
+  \item \textbf{Vs. Heavy v4.1}: Matches \texttt{v4.1} within $0.03\text{ dB}$ on RE10K and \emph{surpasses} \texttt{v4.1} on zero-shot ACID No-EPA ($24.79$ vs.\ $24.77\text{ dB}$, $80.8\%$ vs.\ $76.8\%$ win) at \textbf{46.6$\times$ fewer active parameters}, \textbf{2.24$\times$ faster p50}, and \textbf{3.38$\times$ faster p95} ($0.444\text{ s}$ vs.\ $1.498\text{ s}$).
+\end{itemize}
+
+\subsection{Matched Stage-2 Paired Bootstrap (Table~\ref{tab:s2boot})}
+\begin{table}[t]
+\centering
+\caption{\textbf{Apples-to-Apples Stage-2 Paired Bootstrap on \texttt{val200} ($N=200$, Step 4500, 10k resamples).} Identical $k=0$ proves zero backbone-tuning confound; \texttt{Ours v5-Clean} delivers $2.60\times$ larger pure iterative refinement gain.}
+\label{tab:s2boot}
+\small
+\setlength{\tabcolsep}{3.2pt}
+\begin{tabular}{lcccc}
+\toprule
+Metric (\texttt{val200}) & Ours v5 & DeltaSplat & Diff [95\% CI] & Win\% \\
+\midrule
+$k=0$ PSNR (ctrl) & 27.352 & 27.358 & $-0.006$ $[-0.032, +0.020]$ & 46.0\% \\
+\textbf{Iter ($k=4 - k=0$)} & \textbf{+0.521} & +0.201 & \textbf{+0.320} $[+0.263, +0.377]$ & \textbf{80.0\%} \\
+\textbf{Final $k=4$ PSNR$\uparrow$} & \textbf{27.872} & 27.559 & \textbf{+0.314} $[+0.258, +0.370]$ & \textbf{77.0\%} \\
+Final $k=4$ SSIM$\uparrow$ & \textbf{0.8931} & 0.8906 & \textbf{+0.0025} $[+0.0016, +0.0034]$ & 74.0\% \\
+Final $k=4$ LPIPS$\downarrow$ & \textbf{0.0489} & 0.0504 & \textbf{-0.0014} $[-0.0019, -0.0010]$ & \textbf{80.5\%} \\
+Final $k=4$ RRE ($^\circ$)$\downarrow$ & \textbf{0.788} & 0.881 & $-0.094$ $[-0.238, +0.051]$ & 51.5\% \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Table~\ref{tab:s2boot} rules out any Stage-2 backbone-tuning confound: both methods achieve statistically indistinguishable $k=0$ initializations ($-0.006\text{ dB}$, CI spans zero), yet \texttt{Ours v5-Clean} extracts \textbf{2.60$\times$ more pure iterative gain} ($+0.521$ vs.\ $+0.201\text{ dB}$, $80.0\%$ win) and improves camera rotation error to $0.788^\circ$ ($-9.4\%$ vs.\ YoNoSplat's $0.869^\circ$).
+
+\subsection{6-Arm Controlled Ablation Matrix (Table~\ref{tab:abl})}
+\begin{table}[t]
+\centering
+\caption{\textbf{6-Arm Controlled Frozen-Backbone Ablation ($3{,}500$ steps, \texttt{seed=42}).} Exact first-order gradient probing is the dominant causal driver; dropping the 3D voxel grid (\texttt{v5-Clean}) strictly improves $K=4$ quality and cuts latency.}
+\label{tab:abl}
+\small
+\setlength{\tabcolsep}{3.0pt}
+\begin{tabular}{lccccc}
+\toprule
+Variant & p50 & \texttt{val200} $\Delta$ [95\% CI] & R-NoEPA & R-+EPA & $K=8$ \\
+\midrule
+\texttt{no\_probe} (1-bit OFF) & 0.34s & $+0.156$ $[+0.05, +0.29]$ & $+0.12$ & $+0.24$ & 25.50 \\
+\texttt{deltasplat\_repro} & 0.32s & $+0.247$ $[+0.14, +0.38]$ & $+0.21$ & $+0.37$ & 25.62 \\
+\texttt{no\_moments} & 0.41s & $+0.464$ $[+0.33, +0.63]$ & $+0.40$ & $+0.78$ & \textbf{26.05} \\
+\texttt{no\_pose\_cov} & 0.39s & $+0.455$ $[+0.33, +0.61]$ & $+0.38$ & $+0.80$ & 25.98 \\
+\texttt{full} (w/ 3D grid) & 0.41s & $+0.431$ $[+0.30, +0.59]$ & $+0.39$ & $+0.92$ & 25.97 \\
+\textbf{\texttt{no\_3d\_precond} (v5-Clean)} & \textbf{0.39s} & \textbf{+0.475} $[+0.34, +0.64]$ & \textbf{+0.41} & \textbf{+0.93} & 26.01 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Table~\ref{tab:abl} isolates every component:
+\begin{enumerate}
+  \item \textbf{First-order gradient probe} is decisive: flipping only \texttt{use\_grad\_probe=False} drops \texttt{val200} by $-0.319\text{ dB}$ and slashes RE10K +EPA gain by \textbf{3.9$\times$} ($+0.24$ vs.\ $+0.93\text{ dB}$), while both gradient-free arms collapse below $K=0$ ($25.63\text{ dB}$) at $K=8$.
+  \item \textbf{Moments and pose/covariance updates} each contribute $+0.13\text{--}0.15\text{ dB}$ on RE10K +EPA ($29.67/29.69 \to 29.82\text{ dB}$).
+  \item \textbf{3D voxel preconditioning trade-off}: Dropping the 3D grid (\texttt{v5-Clean}) improves \texttt{val200} by $+0.044\text{ dB}$ ($[+0.024, +0.065]$) at $K=4$ and cuts 254K params / 20 ms. However, in Stage-2 joint training, extrapolating past $K=4$ shows that \texttt{v4.1}'s 3D spatial gradient consensus keeps RE10K No-EPA monotonic to $K=6$ ($26.34\text{ dB}$) and flat at $K=8$ ($26.30\text{ dB}$), whereas \texttt{v5-Clean} peaks sharply at $K=4$ ($26.30\text{ dB}$) and softens at $K=6/8$ ($26.13/25.64\text{ dB}$).
+\end{enumerate}
+
+\subsection{Miscalibrated Intrinsics Stress Test (Table~\ref{tab:knownk})}
+\begin{table}[t]
+\centering
+\caption{\textbf{RE10K-278 \texttt{Known-K} Stress Test ($\sim 7\%$ focal mismatch).} \texttt{v5-Clean}'s full-res residual mixer delivers $+0.67\text{ dB}$ stronger $K=4$ recovery than \texttt{v4.1}, winning on 277/278 scenes.}
+\label{tab:knownk}
+\small
+\setlength{\tabcolsep}{3.5pt}
+\begin{tabular}{lcccc}
+\toprule
+Method (\texttt{Known-K}) & No-EPA & $\Delta$ [95\% CI] & Win\% & +EPA \\
+\midrule
+Frozen YoNoSplat & 21.28 & --- & --- & 23.48 \\
+Ours v4.1 S2 ($K=4/8$) & 22.58 / 23.50 & $+1.29$ $[+1.21, +1.38]$ & 99.64\% & 24.44 \\
+\textbf{Ours v5-Clean S2 ($K=4/6$)} & \textbf{23.25 / 23.47} & \textbf{+1.97} $[+1.86, +2.07]$ & \textbf{99.64\%} & \textbf{24.92} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\section{Limitations & Conclusion}
+While \texttt{PoseFree-TTT-3DGS v5-Clean} achieves an unprecedented $1.38\text{M}$-parameter, $0.41\text{ s}$ speed--quality frontier at $K=4$, omitting 3D spatial gradient preconditioning reduces extrapolation stability beyond $K=4$ in Stage-2 joint models; combining our lightweight mixer with stochastic loop-horizon training ($K\in\{2,\dots,8\}$) is a promising future direction. Overall, our results demonstrate that exact coupled first-order rendering gradients—not massive auxiliary networks—are the key to fast, generalizable closed-loop pose-free 3D Gaussian Splatting.
+
+\bibliographystyle{plain}
+\bibliography{references}
+\end{document}

@@ -59,15 +59,21 @@ posefree-ttt-3dgs/
 │   ├── eval_v5_paper_tables.py       # Full strict-FP32 paper benchmark (RE10K/ACID, Pred-K/Known-K, K=0..8, V=4..12)
 │   ├── eval_v5_ablation_matrix.py    # 10,000-resample paired bootstrap matrix across all 6 ablation arms
 │   ├── eval_external_baselines.py    # Native-parity evaluators for AnySplat, DA3-GIANT & HunyuanWorld-Mirror
+│   ├── make_paper_figures.py         # Reproducible vector SVG figure generator from verified JSONs
+│   ├── export_qualitative_grid.py    # Side-by-side RGB + error-heatmap qualitative grid exporter (GPU)
 │   ├── train_ddp_v4.py               # v4.1 DDP trainer
 │   └── eval_v4_paper_tables.py       # v4.1 benchmark suite
 ├── tests/
 │   ├── test_v5_grad_probe.py         # v5 Step-0 identity, finite-difference & ablation toggle gate
 │   └── test_v4_grad_probe.py         # v4 bilateral finite-difference & invariance gate
+├── paper/
+│   ├── main.tex                      # Complete LaTeX paper manuscript (populated from verified JSONs)
+│   └── references.bib                # BibTeX references
 ├── results/
 │   ├── v5/                           # All verified v5 Stage-2, 6-arm ablation & external SOTA JSON logs
 │   └── v4/                           # Verified v4.1 & Adam-200 FP32 JSON logs
 └── docs/
+    ├── figures/                      # Publication vector SVG charts (Pareto, Ablation, Horizon, ACID/Known-K)
     ├── v5_experiment_report.md       # Full v5 publication-grade benchmark & ablation report
     └── v4_experiment_report.md       # v4.1 experiment report
 ```
